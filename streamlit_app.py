@@ -1,123 +1,111 @@
-import streamlit as st
-import psycopg
-import pandas as pd
-import time
-import hmac
+# PRUEBAS DE ALMACENAMIENTO
 
-st.set_page_config(
-    page_title="Colección numismática",
-    page_icon="🪙",
-    layout="wide"
+import boto3
+import uuid
+from botocore.config import Config
+from PIL import Image
+from io import BytesIO
+
+st.divider()
+st.subheader("Pruebas de almacenamiento de fotografías")
+
+foto = st.file_uploader(
+    "Selecciona una fotografía de prueba",
+    type=["jpg", "jpeg", "png"]
 )
 
-# AUTENTICACIÓN
+if foto is not None:
+    st.image(foto, width=250)
 
-def comprobar_acceso():
+    if st.button("Probar almacenamiento", type="primary"):
+        s3 = None
+        subida = False
+        clave = f"pruebas/{uuid.uuid4()}.jpg"
 
-    if st.session_state.get("autenticado", False):
-        return True
+        try:
+            imagen = Image.open(foto).convert("RGB")
+            imagen.thumbnail((1600, 1600))
 
-    st.title("Colección numismática")
-    st.subheader("Acceso privado")
+            buffer = BytesIO()
+            imagen.save(buffer, format="JPEG", quality=85)
+            contenido = buffer.getvalue()
 
-    with st.form("login"):
-        usuario = st.text_input("Usuario")
-        password = st.text_input("Contraseña", type="password")
-        entrar = st.form_submit_button("Entrar")
+            bucket = st.secrets["AWS_BUCKET"]
 
-    if entrar:
-        usuario_ok = hmac.compare_digest(
-            usuario.encode(),
-            st.secrets["APP_USER"].encode()
-        )
-        password_ok = hmac.compare_digest(
-            password.encode(),
-            st.secrets["APP_PASSWORD"].encode()
-        )
+            s3 = boto3.client(
+                "s3",
+                endpoint_url=st.secrets["AWS_ENDPOINT_URL_S3"],
+                aws_access_key_id=st.secrets["AWS_ACCESS_KEY_ID"],
+                aws_secret_access_key=st.secrets["AWS_SECRET_ACCESS_KEY"],
+                region_name=st.secrets["AWS_REGION"],
+                config=Config(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path"},
+                    request_checksum_calculation="when_required",
+                    response_checksum_validation="when_required"
+                )
+            )
 
-        if usuario_ok and password_ok:
-            st.session_state["autenticado"] = True
-            st.rerun()
-        else:
-            st.error("Usuario o contraseña incorrectos")
+            inicio = time.perf_counter()
 
-    return False
+            s3.put_object(
+                Bucket=bucket,
+                Key=clave,
+                Body=contenido,
+                ContentType="image/jpeg"
+            )
 
+            subida = True
+            tiempo = time.perf_counter() - inicio
 
-if not comprobar_acceso():
-    st.stop()
+            st.success("Fotografía guardada en Neon")
+            st.metric("Tiempo de subida", f"{tiempo:.3f} s")
+            st.metric("Tamaño", f"{len(contenido)/1024:.1f} KB")
 
-# APLICACIÓN PROTEGIDA
+            inicio = time.perf_counter()
 
-with st.sidebar:
-    if st.button("Cerrar sesión"):
-        st.session_state.clear()
-        st.rerun()
+            respuesta = s3.get_object(
+                Bucket=bucket,
+                Key=clave
+            )
 
-st.title("Colección numismática")
-st.subheader("Pruebas de conexión con Neon")
-
-if st.button("Ejecutar pruebas", type="primary"):
-    try:
-        inicio = time.perf_counter()
-
-        with psycopg.connect(
-            st.secrets["DATABASE_URL"],
-            connect_timeout=15
-        ) as conn:
+            recuperada = respuesta["Body"].read()
+            respuesta["Body"].close()
 
             tiempo = time.perf_counter() - inicio
-            st.success("Conexión establecida")
-            st.metric("Tiempo de conexión", f"{tiempo:.3f} s")
 
-            with conn.cursor() as cur:
+            if recuperada != contenido:
+                raise ValueError("Contenido diferente")
 
-                inicio = time.perf_counter()
-                cur.execute("SELECT * FROM prueba_monedas")
-                datos = cur.fetchall()
-                columnas = [c.name for c in cur.description]
+            st.success("Fotografía recuperada correctamente")
+            st.metric("Tiempo de descarga", f"{tiempo:.3f} s")
 
-                tiempo = time.perf_counter() - inicio
-                st.success("Lectura correcta")
-                st.metric("Tiempo de consulta", f"{tiempo:.3f} s")
+            st.image(
+                recuperada,
+                caption="Fotografía recuperada desde Neon",
+                width=350
+            )
 
-                st.dataframe(
-                    pd.DataFrame(datos, columns=columnas),
-                    use_container_width=True
+            s3.delete_object(
+                Bucket=bucket,
+                Key=clave
+            )
+
+            subida = False
+            st.success("Fotografía eliminada correctamente")
+            st.success("Todas las pruebas de almacenamiento superadas")
+
+        except Exception as e:
+            st.error(f"Error: {type(e).__name__}")
+
+            if hasattr(e, "response"):
+                st.write(
+                    e.response.get("Error", {}).get("Code", "")
                 )
 
-                cur.execute("""
-                    INSERT INTO prueba_monedas
-                    (pais, anio, denominacion, cantidad, valor_estimado)
-                    VALUES ('Prueba', 2026, 'Test', 1, 1.00)
-                    RETURNING id
-                """)
-
-                test_id = cur.fetchone()[0]
-                st.success("Escritura correcta")
-
-                cur.execute("""
-                    UPDATE prueba_monedas
-                    SET cantidad = 2
-                    WHERE id = %s
-                    RETURNING cantidad
-                """, (test_id,))
-
-                assert cur.fetchone()[0] == 2
-                st.success("Modificación correcta")
-
-                cur.execute("""
-                    DELETE FROM prueba_monedas
-                    WHERE id = %s
-                    RETURNING id
-                """, (test_id,))
-
-                assert cur.fetchone()[0] == test_id
-                st.success("Eliminación correcta")
-
-            conn.commit()
-
-        st.success("Todas las pruebas superadas")
-
-    except Exception as e:
-        st.error(f"Error: {type(e).__name__}")
+        finally:
+            if subida and s3 is not None:
+                try:
+                    s3.delete_object(Bucket=bucket, Key=clave)
+                except Exception:
+                    st.warning("No se pudo limpiar el archivo de prueba")
