@@ -409,6 +409,56 @@ def catalogo_ui(pagina):
         if st.button('Cerrar ficha'): st.session_state.pop('ficha',None); st.rerun()
 
 
+def numista_ui():
+    import requests
+    st.title('Catálogo Numista')
+    st.caption('Consulta externa de referencia · Fuente: Numista. No modifica el inventario.')
+    def get(path, params):
+        try:
+            r=requests.get('https://api.numista.com/v3/'+path,params=params,headers={'Numista-API-Key':str(st.secrets['NUMISTA_API_KEY'])},timeout=20,allow_redirects=False)
+            if r.status_code != 200:
+                st.error(f'Numista: HTTP {r.status_code}. '+{401:'Comprueba la clave API.',429:'Límite de consultas alcanzado o demasiadas solicitudes.',403:'Acceso no autorizado.'}.get(r.status_code,'')); return None
+            return r.json()
+        except (requests.RequestException, ValueError, KeyError) as e:
+            st.error('No se pudo consultar Numista: '+type(e).__name__); return None
+    with st.form('numista_search'):
+        a,b,c=st.columns(3)
+        pais=a.text_input('País','España')
+        nominal=b.text_input('Denominación','2 euros')
+        anio=c.text_input('Año','1999')
+        buscar=st.form_submit_button('Buscar en Numista')
+    if buscar:
+        st.session_state.pop('numista_result',None); st.session_state.pop('numista_detail',None)
+        q=' '.join(x.strip() for x in (pais,nominal) if x.strip())
+        if not q: st.warning('Introduce país o denominación.'); return
+        params={'q':q,'lang':'es','count':20,'order':'relevance'}
+        if anio.strip(): params['year']=anio.strip()
+        with st.spinner('Consultando Numista…'): result=get('types',params)
+        if result is not None: st.session_state.numista_result=result
+    result=st.session_state.get('numista_result')
+    if result is None: return
+    st.success(f'Conexión correcta. {result.get("count",0)} coincidencias.')
+    for item in result.get('types',[]):
+        with st.container(border=True):
+            st.subheader(str(item.get('title','Sin título')))
+            st.caption(f'N#{item["id"]} · {(item.get("issuer") or {}).get("name","")} · {item.get("min_year", "")}–{item.get("max_year", "")}')
+            if st.button('Consultar ficha de referencia',key=f'numista_{item["id"]}'):
+                detail=get('types/'+str(int(item['id'])),{'lang':'es'})
+                if detail is not None: st.session_state.numista_detail=detail
+            detail=st.session_state.get('numista_detail',{})
+            if detail.get('id')==item['id']:
+                cols=st.columns(2)
+                for col,side,label in zip(cols,['obverse','reverse'],['Anverso','Reverso']):
+                    side_data=detail.get(side) or {}
+                    url=side_data.get('picture') or side_data.get('thumbnail')
+                    if isinstance(url,str) and url.startswith('https://'): col.image(url,caption=label+' · Numista')
+                    else: col.caption(label+': imagen no disponible')
+                    if side_data.get('picture_copyright'): col.caption(str(side_data['picture_copyright']))
+                st.write('Material:',(detail.get('composition') or {}).get('text','No disponible'))
+                st.write('Peso (g):',detail.get('weight','No disponible'),' · Tamaño (mm):',detail.get('size','No disponible'))
+                if detail.get('url'): st.write('Fuente:',detail['url'])
+
+
 if not st.session_state.get('autenticado',False):
     st.title('Colección numismática')
     with st.form('login'):
@@ -420,9 +470,12 @@ if not st.session_state.get('autenticado',False):
     st.stop()
 with st.sidebar:
     st.title('Numismática')
-    pagina=st.radio('Navegación',['Inicio','Colecciones','Catálogo','Añadir moneda','Importar','Estadísticas'],index=0)
+    pagina=st.radio('Navegación',['Inicio','Colecciones','Catálogo','Añadir moneda','Importar','Estadísticas','Numista'],index=0)
     if st.button('Cerrar sesión'):
         st.session_state.clear(); st.rerun()
+if pagina=='Numista':
+    numista_ui()
+    st.stop()
 if pagina!='Importar':
     try:
         catalogo_ui(pagina)
