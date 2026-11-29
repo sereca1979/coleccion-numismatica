@@ -239,6 +239,21 @@ def gestionar_ficha(fid,k,ejemplares):
                 # Preserve the object if the database commit outcome is uncertain.
                 st.error(f'No se pudo confirmar la fotografía ({type(e).__name__}).')
             else: st.rerun()
+    with st.expander('Valoración económica del ejemplar'):
+        historial=consulta('SELECT fecha_valoracion,valor_estimado,divisa,fuente,comentarios FROM valoraciones WHERE inventario_id=%s ORDER BY fecha_valoracion DESC,id DESC',(eid,))
+        st.dataframe(historial,hide_index=True)
+        with st.form(f'valoracion_{eid}'):
+            importe=st.number_input('Valor estimado (EUR)',min_value=0.0,step=0.5)
+            fuente=st.text_input('Fuente de la valoración')
+            notas=st.text_area('Observaciones de valoración')
+            fecha=st.date_input('Fecha de valoración')
+            if st.form_submit_button('Guardar valoración'):
+                if not fuente.strip(): st.warning('Indica la fuente, incluso si es una estimación propia.')
+                else:
+                    try:
+                        ejecutar('INSERT INTO valoraciones(inventario_id,valor_estimado,divisa,fuente,fecha_valoracion,comentarios) VALUES (%s,%s,%s,%s,%s,%s)',(eid,Decimal(str(importe)),'EUR',fuente,fecha,notas))
+                        st.rerun()
+                    except Exception: st.error('No se pudo guardar la valoración.')
     with st.expander('Eliminar ejemplar'):
         st.warning('Elimina únicamente este ejemplar. No elimina la ficha común.')
         if st.checkbox(f'Confirmo eliminar el ejemplar #{eid}',key=f'confirm_del_{eid}'):
@@ -246,6 +261,74 @@ def gestionar_ficha(fid,k,ejemplares):
                 try:
                     ejecutar('DELETE FROM inventario WHERE id=%s AND NOT EXISTS (SELECT 1 FROM fotografias WHERE inventario_id=%s) AND NOT EXISTS (SELECT 1 FROM valoraciones WHERE inventario_id=%s)',(eid,eid,eid)); st.rerun()
                 except Exception: st.error('No eliminado. Los ejemplares con fotografías o valoraciones están protegidos.')
+
+
+def colecciones_ui(resumen):
+    st.caption('Gestiona el inventario de cada propietario.')
+    nombres=resumen.nombre.tolist()
+    for col,r in zip(st.columns(len(nombres)),resumen.itertuples()):
+        with col:
+            with st.container(border=True):
+                st.markdown('**'+r.nombre+'**')
+                st.metric('Ejemplares',fmt(r.ejemplares))
+                if st.button('Consultar',key='coleccion_'+r.nombre):
+                    st.session_state['coleccion_activa']=r.nombre
+    if st.session_state.get('coleccion_activa') not in nombres:
+        st.session_state['coleccion_activa']=nombres[0]
+    nombre=st.selectbox('Colección seleccionada',nombres,key='coleccion_activa')
+    d=consulta("""SELECT i.id AS ejemplar,k.id AS ficha,k.pais,k.anio_original,k.tipo,k.denominacion_original,k.divisa,k.ceca,k.variante,i.estado_conservacion,i.procedencia,i.ubicacion,i.comentarios,
+        v.valor_estimado,v.divisa AS divisa_valor,v.fecha_valoracion
+        FROM inventario i JOIN catalogo k ON k.id=i.catalogo_id JOIN colecciones c ON c.id=i.coleccion_id
+        LEFT JOIN LATERAL (SELECT valor_estimado,divisa,fecha_valoracion FROM valoraciones WHERE inventario_id=i.id ORDER BY fecha_valoracion DESC NULLS LAST,id DESC LIMIT 1) v ON TRUE
+        WHERE c.nombre=%s ORDER BY k.pais,k.anio NULLS LAST,i.id""",(nombre,))
+    st.subheader(nombre)
+    eur=d[(d.divisa_valor=='EUR') & d.valor_estimado.notna()]
+    cols=st.columns(4)
+    cols[0].metric('Fichas',fmt(d.ficha.nunique()))
+    cols[1].metric('Países / etiquetas',fmt(d.pais.nunique()))
+    cols[2].metric('Billetes',fmt((d.tipo=='billete').sum()))
+    cols[3].metric('Valor registrado (EUR)',f'{eur.valor_estimado.sum():,.2f}' if len(eur) else 'Sin valorar')
+    st.caption(f'{len(eur)} de {len(d)} ejemplares con última valoración estimada en EUR. No es una tasación de toda la colección.')
+    t1,t2,t3=st.tabs(['Resumen','Inventario y exportación','Completar con repetidas'])
+    with t1:
+        if not d.empty:
+            st.bar_chart(d.groupby('pais').size().sort_values(ascending=False).head(15))
+            st.dataframe(d.groupby(['pais','tipo']).size().reset_index(name='Ejemplares'),hide_index=True)
+        else: st.info('Colección vacía.')
+    with t2:
+        filtro=st.multiselect('Países',sorted(d.pais.unique()),key='paises_coleccion_'+nombre)
+        vista=d[d.pais.isin(filtro)] if filtro else d
+        st.dataframe(vista,hide_index=True,use_container_width=True)
+        buf=BytesIO()
+        # Avoid spreadsheet formula injection from imported or user-entered text.
+        export=vista.copy()
+        for c in export.select_dtypes(include=['object','string']).columns:
+            export[c]=export[c].map(lambda x: "'"+x if isinstance(x,str) and x.lstrip().startswith(('=','+','-','@')) else x)
+        with pd.ExcelWriter(buf,engine='openpyxl') as writer:
+            export.to_excel(writer,index=False,sheet_name='Inventario')
+        st.download_button('Descargar inventario Excel',buf.getvalue(),file_name=f'{nombre}.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    with t3:
+        if nombre=='Repetidas':
+            st.info('Selecciona una colección de propietario para buscar ejemplares disponibles.'); return
+        st.caption('Coincidencias por ficha común. No se consideran equivalentes fichas distintas sin verificar sus variantes.')
+        disponibles=consulta("""SELECT k.id AS ficha,k.pais,k.anio_original,k.denominacion_original,k.divisa,count(*) AS disponibles
+            FROM inventario i JOIN catalogo k ON k.id=i.catalogo_id JOIN colecciones c ON c.id=i.coleccion_id
+            WHERE c.nombre='Repetidas' AND NOT EXISTS (SELECT 1 FROM inventario j JOIN colecciones cj ON cj.id=j.coleccion_id WHERE j.catalogo_id=k.id AND cj.nombre=%s)
+            GROUP BY k.id ORDER BY k.pais,k.anio NULLS LAST,k.id""",(nombre,))
+        st.metric('Fichas disponibles que faltan',len(disponibles))
+        if disponibles.empty: return
+        st.dataframe(disponibles,hide_index=True,use_container_width=True)
+        etiquetas={int(r.ficha):f'#{r.ficha} · {r.pais} · {r.anio_original} · {r.denominacion_original} {r.divisa}' for r in disponibles.itertuples()}
+        fid=st.selectbox('Ficha para trasladar',list(etiquetas),format_func=etiquetas.get)
+        ej=consulta("SELECT i.id,i.estado_conservacion,i.comentarios FROM inventario i JOIN colecciones c ON c.id=i.coleccion_id WHERE c.nombre='Repetidas' AND i.catalogo_id=%s ORDER BY i.id",(int(fid),))
+        if ej.empty: return
+        st.dataframe(ej,hide_index=True)
+        eid=st.selectbox('Ejemplar físico',ej.id.tolist())
+        if st.checkbox(f'Confirmo trasladar el ejemplar a {nombre}') and st.button('Trasladar ejemplar'):
+            try:
+                ejecutar("UPDATE inventario SET coleccion_id=(SELECT id FROM colecciones WHERE nombre=%s) WHERE id=%s AND coleccion_id=(SELECT id FROM colecciones WHERE nombre='Repetidas')",(nombre,int(eid)))
+                st.rerun()
+            except Exception: st.error('No se pudo trasladar el ejemplar.')
 
 
 def catalogo_ui(pagina):
@@ -264,6 +347,8 @@ def catalogo_ui(pagina):
         st.bar_chart(resumen.set_index('nombre').ejemplares)
         return
     st.title(pagina)
+    if pagina=='Colecciones':
+        colecciones_ui(resumen); return
     if pagina=='Estadísticas':
         st.bar_chart(resumen.set_index('nombre').ejemplares)
         st.subheader('Distribución por país')
@@ -291,9 +376,12 @@ def catalogo_ui(pagina):
     st.caption(f'{fmt(total.fichas)} fichas · {fmt(total.ejemplares)} ejemplares')
     if not total.fichas: st.info('No hay resultados.'); return
     vista=st.radio('Vista',['Tarjetas','Tabla'],horizontal=True)
+    orden=st.selectbox('Ordenar por',['País y año','Año','Valor nominal'])
+    orden_sql={'País y año':'k.pais,k.anio NULLS LAST,k.id','Año':'k.anio NULLS LAST,k.pais,k.id','Valor nominal':'k.valor_nominal NULLS LAST,k.pais,k.id'}[orden]
     limite=24
+    st.caption(f'{(int(total.fichas)+limite-1)//limite} páginas')
     pagina_num=st.number_input('Página',min_value=1,max_value=max(1,(int(total.fichas)+limite-1)//limite),value=1,key='pag_'+hashlib.sha256(repr(params).encode()).hexdigest()[:16])
-    d=consulta("SELECT k.id,k.pais,k.anio_original,k.tipo,k.denominacion_original,k.divisa,count(*) AS cantidad,string_agg(DISTINCT c.nombre, ', ' ORDER BY c.nombre) AS propietarios"+base+' GROUP BY k.id ORDER BY k.pais,k.anio NULLS LAST,k.id LIMIT %s OFFSET %s',params+[limite,(int(pagina_num)-1)*limite])
+    d=consulta("SELECT k.id,k.pais,k.anio_original,k.tipo,k.denominacion_original,k.divisa,count(*) AS cantidad,string_agg(DISTINCT c.nombre, ', ' ORDER BY c.nombre) AS propietarios"+base+' GROUP BY k.id ORDER BY '+orden_sql+' LIMIT %s OFFSET %s',params+[limite,(int(pagina_num)-1)*limite])
     if vista=='Tabla':
         st.dataframe(d.rename(columns={'id':'Ficha','pais':'País','anio_original':'Año / ceca','tipo':'Tipo','denominacion_original':'Nominal','divisa':'Divisa','cantidad':'Ejemplares','propietarios':'Colecciones'}),hide_index=True,use_container_width=True)
         seleccionado=st.selectbox('Abrir ficha',d.id.tolist(),format_func=lambda x: f'Ficha {x}')
