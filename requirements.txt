@@ -1,3 +1,5 @@
 streamlit
 psycopg[binary]>=3.2,<4
 pandas
+boto3
+Pillow
