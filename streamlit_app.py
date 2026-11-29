@@ -1,126 +1,93 @@
 import hmac
-import time
-import uuid
+import re
 from io import BytesIO
-
+import pandas as pd
 import streamlit as st
 import psycopg
-import pandas as pd
-import boto3
-from botocore.config import Config
-from PIL import Image, ImageOps
 
 st.set_page_config(page_title='Colección numismática', layout='wide')
+st.markdown('''<style>.stApp {background:#fff;color:#172033} [data-testid="stSidebar"] {background:#f5f7fa} [data-testid="stMetric"] {border:1px solid #e1e6ed;border-radius:12px;padding:16px} .block-container {padding-top:2rem}</style>''', unsafe_allow_html=True)
 
-if not st.session_state.get('autenticado', False):
-    st.title('Colección numismática')
-    st.subheader('Acceso privado')
-    with st.form('login', clear_on_submit=True):
-        usuario = st.text_input('Usuario')
-        password = st.text_input('Contraseña', type='password')
-        entrar = st.form_submit_button('Entrar')
-    if entrar:
-        usuario_ok = hmac.compare_digest(usuario.encode(), st.secrets['APP_USER'].encode())
-        password_ok = hmac.compare_digest(password.encode(), st.secrets['APP_PASSWORD'].encode())
-        if usuario_ok and password_ok:
-            st.session_state['autenticado'] = True
-            st.rerun()
-        else:
-            st.error('Usuario o contraseña incorrectos')
-    st.stop()
+def texto(v):
+    return '' if pd.isna(v) else str(v).strip()
 
-with st.sidebar:
-    if st.button('Cerrar sesión'):
-        st.session_state.clear()
-        st.rerun()
-
-st.title('Colección numismática')
-st.subheader('Pruebas de conexión con Neon')
-if st.button('Ejecutar pruebas', type='primary'):
+def numero(v):
+    s=texto(v).replace(',','.')
     try:
-        inicio = time.perf_counter()
-        with psycopg.connect(st.secrets['DATABASE_URL'], connect_timeout=15) as conn:
-            st.success('Conexión establecida')
-            st.metric('Tiempo de conexión', f'{time.perf_counter()-inicio:.3f} s')
-            with conn.cursor() as cur:
-                inicio = time.perf_counter()
-                cur.execute('SELECT * FROM prueba_monedas ORDER BY id')
-                datos = cur.fetchall()
-                columnas = [c.name for c in cur.description]
-                st.success('Lectura correcta')
-                st.metric('Tiempo de consulta', f'{time.perf_counter()-inicio:.3f} s')
-                st.dataframe(pd.DataFrame(datos, columns=columnas))
-                cur.execute("INSERT INTO prueba_monedas (pais, anio, denominacion, cantidad, valor_estimado) VALUES ('Prueba', 2026, 'Test', 1, 1.00) RETURNING id")
-                test_id = cur.fetchone()[0]
-                st.success('Escritura correcta')
-                cur.execute('UPDATE prueba_monedas SET cantidad = 2 WHERE id = %s RETURNING cantidad', (test_id,))
-                if cur.fetchone()[0] != 2:
-                    raise ValueError('Modificación incorrecta')
-                st.success('Modificación correcta')
-                cur.execute('DELETE FROM prueba_monedas WHERE id = %s RETURNING id', (test_id,))
-                if cur.fetchone()[0] != test_id:
-                    raise ValueError('Eliminación incorrecta')
-                st.success('Eliminación correcta')
-            conn.commit()
-        st.success('Todas las pruebas de base de datos superadas')
-    except Exception as e:
-        st.error(f'Error de base de datos: {type(e).__name__}')
+        n=float(s)
+        return int(n) if n.is_integer() and n>=0 else None
+    except ValueError:
+        return None
 
-st.divider()
-st.subheader('Pruebas de almacenamiento de fotografías')
-foto = st.file_uploader('Selecciona una fotografía de prueba', type=['jpg', 'jpeg', 'png'])
-if foto is not None:
-    if foto.size > 10 * 1024 * 1024:
-        st.warning('Selecciona una fotografía de menos de 10 MB.')
-    else:
-        try:
-            with Image.open(foto) as original:
-                if original.width * original.height > 40_000_000:
-                    raise ValueError('Imagen demasiado grande')
-                imagen = ImageOps.exif_transpose(original).convert('RGB')
-                imagen.thumbnail((1600, 1600))
-                buffer = BytesIO()
-                imagen.save(buffer, format='JPEG', quality=85)
-                contenido = buffer.getvalue()
-            st.image(contenido, width=250)
-        except Exception:
-            st.error('No se pudo procesar la imagen.')
-            st.stop()
-        if st.button('Probar almacenamiento', type='primary'):
-            s3 = None
-            subida = False
-            clave = f'pruebas/{uuid.uuid4()}.jpg'
-            try:
-                bucket = st.secrets['AWS_BUCKET']
-                s3 = boto3.client('s3', endpoint_url=st.secrets['AWS_ENDPOINT_URL_S3'], aws_access_key_id=st.secrets['AWS_ACCESS_KEY_ID'], aws_secret_access_key=st.secrets['AWS_SECRET_ACCESS_KEY'], region_name=st.secrets['AWS_REGION'], config=Config(signature_version='s3v4', s3={'addressing_style': 'path'}, request_checksum_calculation='when_required', response_checksum_validation='when_required', connect_timeout=15, read_timeout=30))
-                inicio = time.perf_counter()
-                subida = True
-                s3.put_object(Bucket=bucket, Key=clave, Body=contenido, ContentType='image/jpeg')
-                st.success('Fotografía guardada en Neon')
-                st.metric('Tiempo de subida', f'{time.perf_counter()-inicio:.3f} s')
-                st.metric('Tamaño', f'{len(contenido)/1024:.1f} KB')
-                inicio = time.perf_counter()
-                respuesta = s3.get_object(Bucket=bucket, Key=clave)
-                try:
-                    recuperada = respuesta['Body'].read()
-                finally:
-                    respuesta['Body'].close()
-                if recuperada != contenido:
-                    raise ValueError('Contenido diferente')
-                st.success('Fotografía recuperada correctamente')
-                st.metric('Tiempo de descarga', f'{time.perf_counter()-inicio:.3f} s')
-                st.image(recuperada, caption='Fotografía recuperada desde Neon', width=350)
-                s3.delete_object(Bucket=bucket, Key=clave)
-                subida = False
-                st.success('Solicitud de eliminación completada')
-                st.success('Todas las pruebas de almacenamiento superadas')
-            except Exception as e:
-                st.error(f'Error de almacenamiento: {type(e).__name__}')
-                if hasattr(e, 'response'):
-                    st.write(e.response.get('Error', {}).get('Code', ''))
-            finally:
-                if subida and s3 is not None:
-                    try:
-                        s3.delete_object(Bucket=bucket, Key=clave)
-                    except Exception:
-                        st.warning('No se pudo limpiar el archivo de prueba')
+def analizar(data):
+    df=pd.read_excel(BytesIO(data),engine='odf',header=None)
+    encabezado=[texto(v).lower() for v in df.iloc[0]]
+    dani='nº de copias' in encabezado
+    if not dani and not {'trini','javi','laura'}.issubset(encabezado):
+        raise ValueError('Formato no reconocido')
+    piezas=[]; avisos=[]
+    for i,r in df.iterrows():
+        a=[texto(v) for v in r]; a+=['']*(12-len(a))
+        if i==0 or (dani and i<3): continue
+        orden,pais,fecha=a[1:4]
+        if not pais or not fecha or pais.lower() in ('pais','moneda') or fecha.lower() in ('año','total:') or pais.lower().startswith(('total','número de monedas','valor medio')): continue
+        if not orden: avisos.append({'Fila':i+1,'Motivo':'Sin número de orden; revisar','Datos':' | '.join(a)})
+        if dani:
+            q=numero(a[4]); nominal=a[5]; divisa=a[6]; comentario=a[8]; propietarios=[('Dani',q)]
+            tipo='Billete' if 'billete' in orden.lower() or 'billete' in divisa.lower() else 'Moneda'
+            if not nominal or not divisa or q is None or q==0:
+                avisos.append({'Fila':i+1,'Motivo':'Cantidad o denominación incompleta','Datos':' | '.join(a)}); continue
+        else:
+            tipo='Moneda'; comentario=a[7]; valores=[v for v in a[4:7] if v]
+            if not valores: 
+                if a[9]: avisos.append({'Fila':i+1,'Motivo':'Repetidas sin denominación','Datos':' | '.join(a)})
+                continue
+            if len(set(valores))>1:
+                avisos.append({'Fila':i+1,'Motivo':'Denominaciones distintas entre propietarios','Datos':' | '.join(a)}); continue
+            m=re.fullmatch(r'(\d+(?:[.,]\d+)?)\s*(pts?\.?|€)?',valores[0],re.I)
+            if not m:
+                avisos.append({'Fila':i+1,'Motivo':'Denominación no reconocida','Datos':' | '.join(a)}); continue
+            nominal=m.group(1); divisa='Pesetas' if (m.group(2) or '').lower().startswith('pt') else 'EUR'
+            propietarios=[(p,1) for p,v in zip(['Trini','Javi','Laura'],a[4:7]) if v]
+            if a[9]:
+                q=numero(a[9]);
+                if q is None: avisos.append({'Fila':i+1,'Motivo':'Cantidad de repetidas no válida','Datos':' | '.join(a)})
+                elif q: propietarios.append(('Repetidas',q))
+        for propietario,q in propietarios:
+            piezas.append({'Fila':i+1,'Referencia':orden,'Colección':propietario,'País':pais,'Año / ceca':fecha,'Tipo':tipo,'Nominal':nominal,'Divisa':divisa,'Cantidad':q,'Comentarios':comentario})
+    return pd.DataFrame(piezas),pd.DataFrame(avisos)
+
+if not st.session_state.get('autenticado',False):
+    st.title('Colección numismática')
+    with st.form('login'):
+        u=st.text_input('Usuario'); p=st.text_input('Contraseña',type='password')
+        if st.form_submit_button('Entrar'):
+            if hmac.compare_digest(u.encode(),str(st.secrets['APP_USER']).encode()) and hmac.compare_digest(p.encode(),str(st.secrets['APP_PASSWORD']).encode()):
+                st.session_state.autenticado=True; st.rerun()
+            else: st.error('Usuario o contraseña incorrectos')
+    st.stop()
+with st.sidebar:
+    st.title('Numismática')
+    pagina=st.radio('Navegación',['Inicio','Colecciones','Catálogo','Añadir moneda','Importar','Estadísticas'],index=4)
+    if st.button('Cerrar sesión'):
+        st.session_state.clear(); st.rerun()
+if pagina!='Importar':
+    st.title(pagina); st.info('Sección pendiente de desarrollo.'); st.stop()
+st.title('Importar colección')
+st.caption('Revisa tus archivos antes de incorporarlos al catálogo.')
+archivos=st.file_uploader('Archivos originales ODS',type=['ods'],accept_multiple_files=True)
+for archivo in archivos:
+    st.subheader(archivo.name)
+    try:
+        d,a=analizar(archivo.getvalue())
+    except Exception as e:
+        st.error(f'No se pudo interpretar el archivo ({type(e).__name__}).'); continue
+    if d.empty: st.warning('No se encontraron piezas'); continue
+    c=st.columns(3); c[0].metric('Ejemplares detectados',int(d.Cantidad.sum())); c[1].metric('Filas de origen',d.Fila.nunique()); c[2].metric('Avisos',len(a))
+    st.dataframe(d.groupby('Colección',as_index=False).Cantidad.sum(),hide_index=True,use_container_width=True)
+    filtro=st.multiselect('Filtrar colecciones',sorted(d['Colección'].unique()),default=sorted(d['Colección'].unique()),key=archivo.name)
+    st.dataframe(d[d['Colección'].isin(filtro)],hide_index=True,use_container_width=True)
+    if not a.empty:
+        with st.expander('Registros que requieren revisión',expanded=True): st.dataframe(a,hide_index=True,use_container_width=True)
+    st.download_button('Descargar previsualización CSV',d.to_csv(index=False).encode('utf-8-sig'),file_name=archivo.name+'.csv',key='csv'+archivo.name)
+st.info('Modo previsualización: no se escribe ningún dato en Neon.')
