@@ -502,11 +502,11 @@ def identificacion_ui():
     grupos={}
     for r in d.itertuples():
         grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
-    a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos de euros pendientes',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
+    a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
     st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
     if st.button('Identificar monedas automáticamente',type='primary',disabled=not grupos or uso.total>=1900 or uso.auto>=1700):
         progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0
-        lote=list(grupos.items())[:5]
+        lote=list(grupos.items())
         for pos,((pais,n),filas) in enumerate(lote):
             mensaje.write(f'Buscando {pais} · {n:f} €…')
             denominacion=f'{n*100:f} euro cent' if n<1 else f'{n:f} euro'
@@ -514,7 +514,7 @@ def identificacion_ui():
             if not isinstance(result,dict): break
             todos=result.get('types',[])
             if not isinstance(todos,list) or not isinstance(result.get('count'),int) or result['count']>len(todos):
-                st.warning('Búsqueda incompleta; se deja pendiente para no asignar referencias incorrectas.'); break
+                st.warning(f'Búsqueda incompleta para {pais} · {n:f} €; se omite este grupo.'); progreso.progress((pos+1)/len(lote)); continue
             aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
             nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
             items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and normalizar_numista((i.get('issuer') or {}).get('name','')) in nombres]
@@ -523,7 +523,8 @@ def identificacion_ui():
             emisiones={}; fallo=False
             for i in items:
                 ref=int(i['id']); issues=numista_get(f'types/{ref}/issues',{'lang':'es'},'automatico')
-                if not isinstance(issues,list) or not issues: fallo=True; break
+                if not isinstance(issues,list): fallo=True; break
+                if not issues: incierto=True
                 emisiones[ref]=issues
             if fallo: break
             with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
@@ -543,12 +544,12 @@ def identificacion_ui():
                             cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
                         else: dudas+=1
             progreso.progress((pos+1)/len(lote))
-        st.session_state['auto_mensaje']=f'{vinculadas} fichas vinculadas y {dudas} pendientes de revisión en el último lote.'
+        st.session_state['auto_mensaje']=f'{vinculadas} fichas vinculadas y {dudas} pendientes de revisión en la última ejecución.'
         st.rerun()
     if st.session_state.get('auto_mensaje'): st.info(st.session_state['auto_mensaje'])
     pendientes=consulta("SELECT c.id,c.pais,c.anio_original,c.valor_nominal,n.candidatos FROM numista_identificaciones n JOIN catalogo c ON c.id=n.catalogo_id WHERE n.estado='revision' AND coalesce(trim(c.referencia_numista),'')='' ORDER BY c.id")
     st.caption(f'{len(pendientes)} fichas necesitan revisión. No se han modificado.')
-    st.caption('Cada pulsación procesa hasta cinco grupos de euros. El resto de divisas se incorporará después. El contador no incluye peticiones externas ni anteriores a su instalación.')
+    st.caption('Una pulsación procesa los grupos de euros pendientes hasta el límite de consultas o un error. El progreso se guarda por grupo. El contador no incluye peticiones externas ni anteriores a su instalación.')
 
 
 def numista_ui():
