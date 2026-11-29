@@ -409,18 +409,93 @@ def catalogo_ui(pagina):
         if st.button('Cerrar ficha'): st.session_state.pop('ficha',None); st.rerun()
 
 
+def numista_get(path, params, modo):
+    import requests
+    # Reserve a request before contacting the remote service; shared across sessions.
+    try:
+        with psycopg.connect(st.secrets['DATABASE_URL'], connect_timeout=15) as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT pg_advisory_xact_lock(713825)')
+                cur.execute("""SELECT count(*), count(*) FILTER (WHERE modo='automatico'), count(*) FILTER (WHERE codigo_http=429) FROM numista_consultas WHERE fecha >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""")
+                total, auto, bloqueos=cur.fetchone()
+                if bloqueos or total>=1900 or (modo=='automatico' and auto>=1700):
+                    st.warning('Límite interno alcanzado o respuesta 429 registrada este mes.'); return None
+                cur.execute("INSERT INTO numista_consultas(endpoint,modo) VALUES (%s,%s) RETURNING id",(path,modo))
+                rid=cur.fetchone()[0]
+    except Exception as e:
+        st.error('No se pudo reservar la consulta: '+type(e).__name__); return None
+    status=None; resultado=None
+    try:
+        r=requests.get('https://api.numista.com/v3/'+path,params=params,headers={'Numista-API-Key':str(st.secrets['NUMISTA_API_KEY'])},timeout=20,allow_redirects=False)
+        status=r.status_code
+        if status==200: resultado=r.json()
+        else: st.error(f'Numista: HTTP {status}. Se detiene la búsqueda.')
+    except Exception as e:
+        st.error('Consulta fallida: '+type(e).__name__)
+    try:
+        ejecutar('UPDATE numista_consultas SET codigo_http=%s,estado=%s WHERE id=%s',(status,'completada' if resultado is not None else 'error',rid))
+    except Exception:
+        st.error('No se pudo actualizar el registro de la consulta.'); return None
+    return resultado
+
+
+def identificacion_ui():
+    st.title('Identificación Numista')
+    st.caption('Prueba piloto · euros · no vincula ni modifica fichas del catálogo.')
+    uso=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE modo='automatico') AS auto FROM numista_consultas WHERE fecha >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""").iloc[0]
+    st.metric('Peticiones registradas este mes',int(uso.total))
+    st.caption('Tope provisional: 1.700 automáticas y 1.900 totales. No incluye llamadas anteriores ni externas.')
+    d=consulta("""SELECT id,pais,valor_nominal,divisa,tipo,anio,anio_original,ceca FROM catalogo WHERE upper(trim(divisa))='EUR' AND tipo='moneda' AND valor_nominal>0 AND coalesce(trim(referencia_numista),'')='' ORDER BY pais,valor_nominal,anio,id""")
+    grupos={}
+    for r in d.itertuples():
+        clave=(r.pais.strip().lower(),str(Decimal(str(r.valor_nominal)).normalize()))
+        grupos.setdefault(clave,[]).append(r)
+    if not grupos: st.info('No hay grupos disponibles.'); return
+    resultados=st.session_state.setdefault('piloto_resultados',{})
+    opciones=list(grupos)
+    elegidos=st.multiselect('Grupos a probar (máximo 10)',opciones,format_func=lambda k:f'{grupos[k][0].pais} · {Decimal(k[1]):f} EUR · {len(grupos[k])} fichas',max_selections=10)
+    if st.button('Procesar grupos seleccionados',disabled=not elegidos):
+        for k in elegidos:
+            if k in resultados: continue
+            n=Decimal(k[1]); denominacion=f'{n*100:g} céntimos' if n<1 else f'{n:f} euros'
+            if n<1: denominacion=f'{n*100:f} céntimos'.replace('.00 ',' ').replace('.0 ',' ')
+            q=f'{grupos[k][0].pais} {denominacion}'
+            with st.spinner('Buscando '+q):
+                result=numista_get('types',{'q':q,'lang':'es','count':100,'order':'relevance','object_type':147},'automatico')
+            if not isinstance(result,dict): break
+            resultados[k]=result
+    emisiones=st.session_state.setdefault('piloto_emisiones',{})
+    for k in elegidos:
+        if k not in resultados: continue
+        result=resultados[k]; items=result.get('types',[])
+        with st.expander(f'{grupos[k][0].pais} · {Decimal(k[1]):f} EUR',expanded=True):
+            st.write(f'{result.get("count",0)} resultados en Numista; {len(items)} recuperados.')
+            if result.get('count',0)>len(items): st.warning('Resultados incompletos: faltan páginas.')
+            st.dataframe(pd.DataFrame([{'Ficha':r.id,'Año / ceca':r.anio_original,'Ceca':r.ceca} for r in grupos[k]]),hide_index=True)
+            if not items: continue
+            etiquetas={int(i['id']):f"N#{i['id']} · {i.get('title','')} · {(i.get('issuer') or {}).get('name','')} · {i.get('min_year','')}–{i.get('max_year','')}" for i in items}
+            candidato=st.selectbox('Candidato a comprobar',list(etiquetas),format_func=etiquetas.get,key='piloto_'+repr(k))
+            if st.button('Consultar emisiones (1 petición)',key='em_'+repr(k),disabled=candidato in emisiones):
+                result2=numista_get(f'types/{candidato}/issues',{'lang':'es'},'automatico')
+                if isinstance(result2,list): emisiones[candidato]=result2
+            if candidato in emisiones:
+                issues=emisiones[candidato]
+                st.dataframe(pd.DataFrame([{'Emisión':i.get('id'),'Año':i.get('year'),'Ceca':i.get('mint_letter'),'Comentario':i.get('comment')} for i in issues]),hide_index=True)
+                filas=[]
+                for r in grupos[k]:
+                    matches=[i for i in issues if pd.notna(r.anio) and i.get('year')==r.anio and (not r.ceca or str(i.get('mint_letter') or '').strip().upper()==str(r.ceca).strip().upper())]
+                    filas.append({'Ficha':r.id,'Año / ceca':r.anio_original,'Emisiones compatibles por año y ceca':len(matches),'IDs':', '.join(str(i['id']) for i in matches)})
+                st.dataframe(pd.DataFrame(filas),hide_index=True)
+                st.caption('Compatibilidad parcial: verificar emisor, nominal, diseño y variantes. No es una identificación confirmada.')
+    st.caption('Los resultados de esta prueba permanecen en la sesión; el contador de peticiones se guarda en Neon.')
+
+
 def numista_ui():
     import requests
     st.title('Catálogo Numista')
     st.caption('Consulta externa de referencia · Fuente: Numista. No modifica el inventario.')
     def get(path, params):
-        try:
-            r=requests.get('https://api.numista.com/v3/'+path,params=params,headers={'Numista-API-Key':str(st.secrets['NUMISTA_API_KEY'])},timeout=20,allow_redirects=False)
-            if r.status_code != 200:
-                st.error(f'Numista: HTTP {r.status_code}. '+{401:'Comprueba la clave API.',429:'Límite de consultas alcanzado o demasiadas solicitudes.',403:'Acceso no autorizado.'}.get(r.status_code,'')); return None
-            return r.json()
-        except (requests.RequestException, ValueError, KeyError) as e:
-            st.error('No se pudo consultar Numista: '+type(e).__name__); return None
+        return numista_get(path, params, 'manual')
     with st.form('numista_search'):
         a,b,c=st.columns(3)
         pais=a.text_input('País','España')
@@ -470,9 +545,12 @@ if not st.session_state.get('autenticado',False):
     st.stop()
 with st.sidebar:
     st.title('Numismática')
-    pagina=st.radio('Navegación',['Inicio','Colecciones','Catálogo','Añadir moneda','Importar','Estadísticas','Numista'],index=0)
+    pagina=st.radio('Navegación',['Inicio','Colecciones','Catálogo','Añadir moneda','Importar','Estadísticas','Numista','Identificación Numista'],index=0)
     if st.button('Cerrar sesión'):
         st.session_state.clear(); st.rerun()
+if pagina=='Identificación Numista':
+    identificacion_ui()
+    st.stop()
 if pagina=='Numista':
     numista_ui()
     st.stop()
