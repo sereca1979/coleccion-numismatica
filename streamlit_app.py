@@ -439,6 +439,15 @@ def numista_get(path, params, modo):
     return resultado
 
 
+def nominal_euro_titulo(titulo):
+    # Filtro conservador: solo títulos con denominación explícita.
+    m=re.match(r'^\s*(\d+(?:[.,]\d+)?)\s+(euro\s+cents?|c[eé]ntimos?(?:\s+de\s+euro)?|euros?)\b', str(titulo), re.I)
+    if not m: return None
+    n=Decimal(m.group(1).replace(',', '.'))
+    unidad=m.group(2).lower()
+    return n/100 if 'cent' in unidad or 'cént' in unidad else n
+
+
 def identificacion_ui():
     st.title('Identificación Numista')
     st.caption('Prueba piloto · euros · no vincula ni modifica fichas del catálogo.')
@@ -451,7 +460,7 @@ def identificacion_ui():
         clave=(r.pais.strip().lower(),str(Decimal(str(r.valor_nominal)).normalize()))
         grupos.setdefault(clave,[]).append(r)
     if not grupos: st.info('No hay grupos disponibles.'); return
-    resultados=st.session_state.setdefault('piloto_resultados',{})
+    resultados=st.session_state.setdefault('piloto_resultados_v2',{})
     opciones=list(grupos)
     elegidos=st.multiselect('Grupos a probar (máximo 10)',opciones,format_func=lambda k:f'{grupos[k][0].pais} · {Decimal(k[1]):f} EUR · {len(grupos[k])} fichas',max_selections=10)
     if st.button('Procesar grupos seleccionados',disabled=not elegidos):
@@ -460,6 +469,7 @@ def identificacion_ui():
             n=Decimal(k[1]); denominacion=f'{n*100:g} céntimos' if n<1 else f'{n:f} euros'
             if n<1: denominacion=f'{n*100:f} céntimos'.replace('.00 ',' ').replace('.0 ',' ')
             q=f'{grupos[k][0].pais} {denominacion}'
+            if n==Decimal('0.01'): q=f'{grupos[k][0].pais} 1 euro cent'
             with st.spinner('Buscando '+q):
                 result=numista_get('types',{'q':q,'lang':'es','count':100,'order':'relevance','object_type':147},'automatico')
             if not isinstance(result,dict): break
@@ -467,12 +477,15 @@ def identificacion_ui():
     emisiones=st.session_state.setdefault('piloto_emisiones',{})
     for k in elegidos:
         if k not in resultados: continue
-        result=resultados[k]; items=result.get('types',[])
+        result=resultados[k]; todos=result.get('types',[])
+        items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==Decimal(k[1])]
         with st.expander(f'{grupos[k][0].pais} · {Decimal(k[1]):f} EUR',expanded=True):
-            st.write(f'{result.get("count",0)} resultados en Numista; {len(items)} recuperados.')
-            if result.get('count',0)>len(items): st.warning('Resultados incompletos: faltan páginas.')
+            st.write(f'{result.get("count",0)} resultados en Numista; {len(todos)} recuperados; {len(items)} con nominal compatible.')
+            if result.get('count',0)>len(todos): st.warning('Resultados incompletos: faltan páginas.')
             st.dataframe(pd.DataFrame([{'Ficha':r.id,'Año / ceca':r.anio_original,'Ceca':r.ceca} for r in grupos[k]]),hide_index=True)
-            if not items: continue
+            if not items:
+                st.warning('Ningún candidato con nominal verificable. No se consultarán emisiones.')
+                continue
             etiquetas={int(i['id']):f"N#{i['id']} · {i.get('title','')} · {(i.get('issuer') or {}).get('name','')} · {i.get('min_year','')}–{i.get('max_year','')}" for i in items}
             candidato=st.selectbox('Candidato a comprobar',list(etiquetas),format_func=etiquetas.get,key='piloto_'+repr(k))
             if st.button('Consultar emisiones (1 petición)',key='em_'+repr(k),disabled=candidato in emisiones):
