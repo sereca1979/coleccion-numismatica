@@ -121,6 +121,133 @@ def consulta(sql, params=()):
 def fmt(n):
     return f'{int(n):,}'.replace(',', '.')
 
+def ejecutar(sql, params=()):
+    with psycopg.connect(st.secrets['DATABASE_URL'], connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            if cur.rowcount != 1: raise ValueError('Registro no encontrado o modificado')
+
+
+def campos_ficha(k=None):
+    def v(c):
+        x = None if k is None else k[c]
+        return '' if x is None or pd.isna(x) else str(x)
+    tipo=st.selectbox('Tipo de pieza',['moneda','billete'],index=int(v('tipo')=='billete'))
+    pais=st.text_input('País',v('pais')).strip()
+    fecha=st.text_input('Año / ceca original',v('anio_original')).strip()
+    anio=st.text_input('Año numérico',v('anio')).strip()
+    ceca=st.text_input('Ceca',v('ceca')).strip()
+    nominal=st.text_input('Valor nominal',v('denominacion_original')).strip()
+    divisa=st.text_input('Divisa',v('divisa')).strip()
+    variante=st.text_input('Variante',v('variante'))
+    descripcion=st.text_area('Descripción',v('descripcion'))
+    return tipo,pais,fecha,anio,ceca,nominal,divisa,variante,descripcion
+
+
+def validar_ficha(campos):
+    tipo,pais,fecha,anio,ceca,nominal,divisa,variante,descripcion=campos
+    if not pais or not nominal or not divisa: raise ValueError('Completa país, nominal y divisa')
+    n=Decimal(nominal.replace(',','.'))
+    if not n.is_finite() or n<=0: raise ValueError('Nominal no válido')
+    return tipo,pais,fecha or None,int(anio) if anio else None,ceca or None,n,nominal,divisa,variante,descripcion
+
+
+def alta_ui():
+    colecciones=consulta('SELECT id,nombre FROM colecciones ORDER BY nombre')
+    nombres=dict(zip(colecciones.id,colecciones.nombre))
+    modo=st.radio('Tipo de alta',['Ficha existente','Ficha nueva'],horizontal=True)
+    fid=None
+    if modo=='Ficha existente':
+        q=st.text_input('Buscar ficha por país, año o nominal')
+        if not q.strip(): st.info('Introduce un término para buscar.'); return
+        d=consulta("SELECT id,concat_ws(' · ',pais,anio_original,denominacion_original,divisa) AS etiqueta FROM catalogo WHERE concat_ws(' ',pais,anio_original,denominacion_original,divisa) ILIKE %s ORDER BY pais,anio,id LIMIT 200",('%'+q+'%',))
+        if d.empty: st.info('Sin resultados'); return
+        etiquetas=dict(zip(d.id,d.etiqueta))
+        fid=st.selectbox('Ficha',d.id.tolist(),format_func=lambda x:f'{etiquetas[x]} (#{x})')
+    with st.form('alta_manual'):
+        campos=campos_ficha() if modo=='Ficha nueva' else None
+        cid=st.selectbox('Colección',list(nombres),format_func=nombres.get)
+        cantidad=st.number_input('Ejemplares',1,1000,1)
+        comentario=st.text_area('Comentarios')
+        if st.form_submit_button('Guardar ejemplares'):
+            try:
+                with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+                    with conn.cursor() as cur:
+                        if campos is not None:
+                            cur.execute('INSERT INTO catalogo(tipo,pais,anio_original,anio,ceca,valor_nominal,denominacion_original,divisa,variante,descripcion) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',validar_ficha(campos)); fid=cur.fetchone()[0]
+                        cur.executemany('INSERT INTO inventario(catalogo_id,coleccion_id,comentarios) VALUES (%s,%s,%s)',[(int(fid),int(cid),comentario)]*int(cantidad))
+                st.success(f'{cantidad} ejemplares guardados.')
+            except Exception as e: st.error(f'Alta cancelada ({type(e).__name__}). Comprueba los campos.')
+
+
+def storage():
+    import boto3
+    from botocore.config import Config
+    return boto3.client('s3',endpoint_url=st.secrets['AWS_ENDPOINT_URL_S3'],aws_access_key_id=st.secrets['AWS_ACCESS_KEY_ID'],aws_secret_access_key=st.secrets['AWS_SECRET_ACCESS_KEY'],region_name=st.secrets['AWS_REGION'],config=Config(signature_version='s3v4',s3={'addressing_style':'path'},request_checksum_calculation='when_required',response_checksum_validation='when_required'))
+
+
+def gestionar_ficha(fid,k,ejemplares):
+    with st.expander('Editar ficha común'):
+        st.warning('Los cambios afectan a todos los ejemplares de esta ficha.')
+        with st.form(f'editar_ficha_{fid}'):
+            campos=campos_ficha(k)
+            confirmar=st.checkbox('Confirmo el cambio de la ficha común')
+            if st.form_submit_button('Guardar ficha'):
+                if not confirmar: st.warning('Confirma el cambio.')
+                else:
+                    try:
+                        ejecutar('UPDATE catalogo SET tipo=%s,pais=%s,anio_original=%s,anio=%s,ceca=%s,valor_nominal=%s,denominacion_original=%s,divisa=%s,variante=%s,descripcion=%s WHERE id=%s',(*validar_ficha(campos),int(fid)))
+                        st.rerun()
+                    except Exception as e: st.error(f'No se guardó ({type(e).__name__}).')
+    if ejemplares.empty: return
+    etiquetas={r['id']:f"#{r['id']} · {r['Colección']}" for r in ejemplares.to_dict('records')}
+    eid=int(st.selectbox('Seleccionar ejemplar físico',list(etiquetas),format_func=etiquetas.get,key=f'ej_{fid}'))
+    i=consulta('SELECT * FROM inventario WHERE id=%s',(eid,)).iloc[0]
+    cs=consulta('SELECT id,nombre FROM colecciones ORDER BY nombre'); nombres=dict(zip(cs.id,cs.nombre))
+    def v(c): return '' if pd.isna(i[c]) else str(i[c])
+    with st.expander('Editar o trasladar ejemplar'):
+        with st.form(f'editar_ej_{eid}'):
+            cid=st.selectbox('Colección de destino',list(nombres),index=list(nombres).index(i.coleccion_id),format_func=nombres.get)
+            conservacion=st.text_input('Conservación',v('estado_conservacion'))
+            procedencia=st.text_input('Procedencia',v('procedencia'))
+            ubicacion=st.text_input('Ubicación',v('ubicacion'))
+            comentarios=st.text_area('Comentarios',v('comentarios'))
+            if st.form_submit_button('Guardar ejemplar'):
+                try:
+                    ejecutar('UPDATE inventario SET coleccion_id=%s,estado_conservacion=%s,procedencia=%s,ubicacion=%s,comentarios=%s WHERE id=%s',(int(cid),conservacion,procedencia,ubicacion,comentarios,eid)); st.rerun()
+                except Exception as e: st.error(f'No se guardó ({type(e).__name__}).')
+    with st.expander('Fotografías del ejemplar'):
+        fotos=consulta('SELECT tipo,ruta_storage FROM fotografias WHERE inventario_id=%s ORDER BY id',(eid,))
+        for r in fotos.itertuples():
+            try:
+                body=storage().get_object(Bucket=st.secrets['AWS_BUCKET'],Key=r.ruta_storage)['Body']
+                try: st.image(body.read(),caption=r.tipo,width=240)
+                finally: body.close()
+            except Exception: st.warning('No se pudo recuperar una fotografía.')
+        lado=st.selectbox('Cara',['anverso','reverso','canto','otra'],key=f'lado_{eid}')
+        foto=st.file_uploader('Seleccionar fotografía',type=['jpg','jpeg','png'],key=f'foto_{eid}')
+        if foto and st.button('Guardar fotografía',key=f'subir_{eid}'):
+            import uuid
+            from PIL import Image,ImageOps
+            ruta=f'ejemplares/{eid}/{uuid.uuid4()}.jpg'; subido=False
+            try:
+                with Image.open(foto) as im:
+                    im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((1600,1600)); buf=BytesIO(); im.save(buf,format='JPEG',quality=85)
+                storage().put_object(Bucket=st.secrets['AWS_BUCKET'],Key=ruta,Body=buf.getvalue(),ContentType='image/jpeg'); subido=True
+                ejecutar('INSERT INTO fotografias(inventario_id,tipo,ruta_storage) VALUES (%s,%s,%s)',(eid,lado,ruta))
+            except Exception as e:
+                # Preserve the object if the database commit outcome is uncertain.
+                st.error(f'No se pudo confirmar la fotografía ({type(e).__name__}).')
+            else: st.rerun()
+    with st.expander('Eliminar ejemplar'):
+        st.warning('Elimina únicamente este ejemplar. No elimina la ficha común.')
+        if st.checkbox(f'Confirmo eliminar el ejemplar #{eid}',key=f'confirm_del_{eid}'):
+            if st.button('Eliminar definitivamente',key=f'del_{eid}'):
+                try:
+                    ejecutar('DELETE FROM inventario WHERE id=%s AND NOT EXISTS (SELECT 1 FROM fotografias WHERE inventario_id=%s) AND NOT EXISTS (SELECT 1 FROM valoraciones WHERE inventario_id=%s)',(eid,eid,eid)); st.rerun()
+                except Exception: st.error('No eliminado. Los ejemplares con fotografías o valoraciones están protegidos.')
+
+
 def catalogo_ui(pagina):
     resumen=consulta('SELECT c.nombre, count(i.id) AS ejemplares FROM colecciones c LEFT JOIN inventario i ON i.coleccion_id=c.id GROUP BY c.nombre ORDER BY c.nombre')
     if pagina=='Inicio':
@@ -143,12 +270,12 @@ def catalogo_ui(pagina):
         st.dataframe(consulta('SELECT k.pais AS "País", count(*) AS "Ejemplares" FROM inventario i JOIN catalogo k ON k.id=i.catalogo_id GROUP BY k.pais ORDER BY count(*) DESC'),hide_index=True,use_container_width=True)
         return
     if pagina=='Añadir moneda':
-        st.info('El alta manual se incorporará en la siguiente fase.'); return
+        alta_ui(); return
     st.caption('Explora las fichas y los ejemplares de tu colección.')
     opciones=consulta('SELECT DISTINCT pais FROM catalogo ORDER BY pais').pais.tolist()
     a,b,c=st.columns(3)
     propietarios=a.multiselect('Colecciones',resumen.nombre.tolist(),default=resumen.nombre.tolist())
-    paises=b.multiselect('País',opciones)
+    paises=b.multiselect('País',opciones,placeholder='Seleccionar países')
     tipo=c.selectbox('Tipo',['Todos','moneda','billete'])
     a,b,c=st.columns(3)
     anio=a.text_input('Año o ceca'); nominal=b.text_input('Valor nominal'); divisa=c.text_input('Divisa')
@@ -190,6 +317,7 @@ def catalogo_ui(pagina):
         ejemplares=consulta('SELECT i.id,c.nombre AS "Colección",i.estado_conservacion AS "Conservación",i.comentarios AS "Comentarios" FROM inventario i JOIN colecciones c ON c.id=i.coleccion_id WHERE i.catalogo_id=%s ORDER BY c.nombre,i.id',(fid,))
         st.dataframe(ejemplares,hide_index=True,use_container_width=True)
         st.caption('La ficha muestra todos los ejemplares asociados, incluso los de otras colecciones.')
+        gestionar_ficha(fid,k,ejemplares)
         if st.button('Cerrar ficha'): st.session_state.pop('ficha',None); st.rerun()
 
 
