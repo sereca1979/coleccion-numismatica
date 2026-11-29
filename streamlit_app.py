@@ -459,23 +459,23 @@ def numista_get(path, params, modo):
                 cur.execute("""SELECT count(*), count(*) FILTER (WHERE modo='automatico'), count(*) FILTER (WHERE codigo_http=429) FROM numista_consultas WHERE fecha >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""")
                 total, auto, bloqueos=cur.fetchone()
                 if bloqueos or total>=1900 or (modo=='automatico' and auto>=1700):
-                    st.warning('Límite interno alcanzado o respuesta 429 registrada este mes.'); return None
+                    st.session_state['numista_error']='Límite interno alcanzado o respuesta 429 registrada este mes.'; st.warning(st.session_state['numista_error']); return None
                 cur.execute("INSERT INTO numista_consultas(endpoint,modo) VALUES (%s,%s) RETURNING id",(path,modo))
                 rid=cur.fetchone()[0]
     except Exception as e:
-        st.error('No se pudo reservar la consulta: '+type(e).__name__); return None
+        st.session_state['numista_error']='No se pudo reservar la consulta: '+type(e).__name__; st.error(st.session_state['numista_error']); return None
     status=None; resultado=None
     try:
         r=requests.get('https://api.numista.com/v3/'+path,params=params,headers={'Numista-API-Key':str(st.secrets['NUMISTA_API_KEY'])},timeout=20,allow_redirects=False)
         status=r.status_code
         if status==200: resultado=r.json()
-        else: st.error(f'Numista: HTTP {status}. Se detiene la búsqueda.')
+        else: st.session_state['numista_error']=f'Numista: HTTP {status}'; st.error(st.session_state['numista_error'])
     except Exception as e:
-        st.error('Consulta fallida: '+type(e).__name__)
+        st.session_state['numista_error']='Consulta fallida: '+type(e).__name__; st.error(st.session_state['numista_error'])
     try:
         ejecutar('UPDATE numista_consultas SET codigo_http=%s,estado=%s WHERE id=%s',(status,'completada' if resultado is not None else 'error',rid))
     except Exception:
-        st.error('No se pudo actualizar el registro de la consulta.'); return None
+        st.session_state['numista_error']='No se pudo actualizar el registro de la consulta.'; st.error(st.session_state['numista_error']); return None
     return resultado
 
 
@@ -502,53 +502,76 @@ def identificacion_ui():
     grupos={}
     for r in d.itertuples():
         grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
+    omitidos=set(consulta("SELECT clave_grupo FROM numista_grupos WHERE estado='revision'").clave_grupo)
+    grupos={k:v for k,v in grupos.items() if json.dumps([k[0],str(k[1].normalize()),'EUR','moneda'],ensure_ascii=False) not in omitidos}
     a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
     st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
     if st.button('Identificar monedas automáticamente',type='primary',disabled=not grupos or uso.total>=1900 or uso.auto>=1700):
         progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0
         lote=list(grupos.items())
-        for pos,((pais,n),filas) in enumerate(lote):
-            mensaje.write(f'Buscando {pais} · {n:f} €…')
-            denominacion=f'{n*100:f} euro cent' if n<1 else f'{n:f} euro'
-            result=numista_get('types',{'q':f'{pais} {denominacion}','lang':'es','count':100,'order':'relevance','object_type':147},'automatico')
-            if not isinstance(result,dict): break
-            todos=result.get('types',[])
-            if not isinstance(todos,list) or not isinstance(result.get('count'),int) or result['count']>len(todos):
-                st.warning(f'Búsqueda incompleta para {pais} · {n:f} €; se omite este grupo.'); progreso.progress((pos+1)/len(lote)); continue
-            aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
-            nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
-            items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and normalizar_numista((i.get('issuer') or {}).get('name','')) in nombres]
-            # Never auto-link if an unverified title from the same issuer could hide another type.
-            incierto=any(normalizar_numista((i.get('issuer') or {}).get('name','')) in nombres and nominal_euro_titulo(i.get('title','')) is None for i in todos)
-            emisiones={}; fallo=False
-            for i in items:
-                ref=int(i['id']); issues=numista_get(f'types/{ref}/issues',{'lang':'es'},'automatico')
-                if not isinstance(issues,list): fallo=True; break
-                if not issues: incierto=True
-                emisiones[ref]=issues
-            if fallo: break
-            with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
-                with conn.cursor() as cur:
-                    for r in filas:
-                        matches=[]
-                        for ref,issues in emisiones.items():
-                            if pd.notna(r.anio) and any(str(i.get('year'))==str(int(r.anio)) and (not r.ceca or str(i.get('mint_letter') or '').strip().upper()==str(r.ceca).strip().upper()) for i in issues): matches.append(ref)
-                        # Only type-level links; variants and special designs require review.
-                        claro=len(matches)==1 and not incierto and not texto(r.variante) and '(' not in pais
-                        estado='confirmada' if claro else 'revision'
-                        cur.execute("SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE",(int(r.id),)); actual=cur.fetchone()
-                        if not actual or (actual[0] or '').strip(): continue
-                        cur.execute("INSERT INTO numista_identificaciones(catalogo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO NOTHING",(int(r.id),estado,str(matches[0]) if len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_euro'))
-                        if cur.rowcount!=1: continue
-                        if claro:
-                            cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
-                        else: dudas+=1
-            progreso.progress((pos+1)/len(lote))
-        st.session_state['auto_mensaje']=f'{vinculadas} fichas vinculadas y {dudas} pendientes de revisión en la última ejecución.'
+        motivo="Procesamiento finalizado"
+        st.session_state.pop("auto_mensaje",None)
+        st.session_state.pop("numista_error",None)
+        clave=None
+        try:
+            for pos,((pais,n),filas) in enumerate(lote):
+                clave=json.dumps([pais,str(n.normalize()),'EUR','moneda'],ensure_ascii=False)
+                ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
+                mensaje.write(f'Buscando {pais} · {n:f} €…')
+                denominacion=f'{n*100:f} euro cent' if n<1 else f'{n:f} euro'
+                result=numista_get('types',{'q':f'{pais} {denominacion}','lang':'es','count':100,'order':'relevance','object_type':147},'automatico')
+                if not isinstance(result,dict):
+                    motivo=st.session_state.get('numista_error','Respuesta de búsqueda inesperada')
+                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                todos=result.get('types',[])
+                if not isinstance(todos,list) or not isinstance(result.get('count'),int) or result['count']>len(todos):
+                    ejecutar("UPDATE numista_grupos SET estado='revision',observaciones='Búsqueda incompleta o paginada' WHERE clave_grupo=%s",(clave,)); motivo=f'Búsqueda incompleta: {pais} · {n:f} €'; break
+                aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
+                nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
+                items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and normalizar_numista((i.get('issuer') or {}).get('name','')) in nombres]
+                # Never auto-link if an unverified title from the same issuer could hide another type.
+                incierto=any(normalizar_numista((i.get('issuer') or {}).get('name','')) in nombres and nominal_euro_titulo(i.get('title','')) is None for i in todos)
+                emisiones={}; fallo=False
+                for i in items:
+                    ref=int(i['id']); issues=numista_get(f'types/{ref}/issues',{'lang':'es'},'automatico')
+                    if not isinstance(issues,list): fallo=True; break
+                    if not issues: incierto=True
+                    emisiones[ref]=issues
+                if fallo:
+                    motivo=st.session_state.get('numista_error','Formato inesperado de emisiones')
+                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute('SELECT id FROM numista_grupos WHERE clave_grupo=%s',(clave,)); gid=cur.fetchone()[0]
+                        for r in filas:
+                            matches=[]
+                            for ref,issues in emisiones.items():
+                                if pd.notna(r.anio) and any(str(i.get('year'))==str(int(r.anio)) and (not r.ceca or str(i.get('mint_letter') or '').strip().upper()==str(r.ceca).strip().upper()) for i in issues): matches.append(ref)
+                            # Only type-level links; variants and special designs require review.
+                            claro=len(matches)==1 and not incierto and not texto(r.variante) and '(' not in pais
+                            estado='confirmada' if claro else 'revision'
+                            cur.execute("SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE",(int(r.id),)); actual=cur.fetchone()
+                            if not actual or (actual[0] or '').strip(): continue
+                            cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO NOTHING",(int(r.id),gid,estado,str(matches[0]) if len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_euro'))
+                            if cur.rowcount!=1: continue
+                            if claro:
+                                cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
+                            else: dudas+=1
+                        cur.execute("UPDATE numista_grupos SET estado='procesado',observaciones=NULL WHERE id=%s",(gid,))
+                progreso.progress((pos+1)/len(lote))
+        except Exception as e:
+            motivo='Error interno: '+type(e).__name__
+            if clave:
+                try: ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
+                except Exception: pass
+        st.session_state['auto_mensaje']=f'{motivo}. {vinculadas} fichas vinculadas y {dudas} pendientes de revisión en esta ejecución.'
         st.rerun()
     if st.session_state.get('auto_mensaje'): st.info(st.session_state['auto_mensaje'])
     pendientes=consulta("SELECT c.id,c.pais,c.anio_original,c.valor_nominal,n.candidatos FROM numista_identificaciones n JOIN catalogo c ON c.id=n.catalogo_id WHERE n.estado='revision' AND coalesce(trim(c.referencia_numista),'')='' ORDER BY c.id")
     st.caption(f'{len(pendientes)} fichas necesitan revisión. No se han modificado.')
+    ultimo=consulta("SELECT pais,valor_nominal,estado,observaciones FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 1")
+    if not ultimo.empty:
+        u=ultimo.iloc[0]; st.caption(f'Último grupo registrado: {u.pais} · {u.valor_nominal} EUR · {u.estado}. {texto(u.observaciones)}')
     st.caption('Una pulsación procesa los grupos de euros pendientes hasta el límite de consultas o un error. El progreso se guarda por grupo. El contador no incluye peticiones externas ni anteriores a su instalación.')
 
 
