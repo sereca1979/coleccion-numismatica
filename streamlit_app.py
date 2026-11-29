@@ -112,6 +112,87 @@ def guardar(archivo, d, originales):
             cur.execute("UPDATE importaciones SET estado='completada',registros_importados=%s WHERE id=%s",(len(inventario),imp))
     return True
 
+def consulta(sql, params=()):
+    with psycopg.connect(st.secrets['DATABASE_URL'], connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            return pd.DataFrame(cur.fetchall(), columns=[c.name for c in cur.description])
+
+def fmt(n):
+    return f'{int(n):,}'.replace(',', '.')
+
+def catalogo_ui(pagina):
+    resumen=consulta('SELECT c.nombre, count(i.id) AS ejemplares FROM colecciones c LEFT JOIN inventario i ON i.coleccion_id=c.id GROUP BY c.nombre ORDER BY c.nombre')
+    if pagina=='Inicio':
+        st.title('Mi colección numismática')
+        st.caption('Inventario familiar · Resumen general')
+        datos=consulta('SELECT count(DISTINCT k.id) AS fichas, count(DISTINCT k.pais) AS paises, count(*) FILTER (WHERE k.tipo=\'billete\') AS billetes FROM inventario i JOIN catalogo k ON k.id=i.catalogo_id').iloc[0]
+        cols=st.columns(4)
+        for col,label,val in zip(cols,['Ejemplares','Fichas de catálogo','Países / etiquetas','Billetes'],[resumen.ejemplares.sum(),datos.fichas,datos.paises,datos.billetes]): col.metric(label,fmt(val))
+        st.subheader('Mis colecciones')
+        for col,r in zip(st.columns(5),resumen.itertuples()):
+            with col:
+                with st.container(border=True):
+                    st.markdown('**'+r.nombre+'**'); st.title(fmt(r.ejemplares)); st.caption('Ejemplares')
+        st.bar_chart(resumen.set_index('nombre').ejemplares)
+        return
+    st.title(pagina)
+    if pagina=='Estadísticas':
+        st.bar_chart(resumen.set_index('nombre').ejemplares)
+        st.subheader('Distribución por país')
+        st.dataframe(consulta('SELECT k.pais AS "País", count(*) AS "Ejemplares" FROM inventario i JOIN catalogo k ON k.id=i.catalogo_id GROUP BY k.pais ORDER BY count(*) DESC'),hide_index=True,use_container_width=True)
+        return
+    if pagina=='Añadir moneda':
+        st.info('El alta manual se incorporará en la siguiente fase.'); return
+    st.caption('Explora las fichas y los ejemplares de tu colección.')
+    opciones=consulta('SELECT DISTINCT pais FROM catalogo ORDER BY pais').pais.tolist()
+    a,b,c=st.columns(3)
+    propietarios=a.multiselect('Colecciones',resumen.nombre.tolist(),default=resumen.nombre.tolist())
+    paises=b.multiselect('País',opciones)
+    tipo=c.selectbox('Tipo',['Todos','moneda','billete'])
+    a,b,c=st.columns(3)
+    anio=a.text_input('Año o ceca'); nominal=b.text_input('Valor nominal'); divisa=c.text_input('Divisa')
+    buscar=st.text_input('Buscar por país, descripción o comentarios')
+    where=['c.nombre = ANY(%s)']; params=[propietarios]
+    if paises: where.append('k.pais = ANY(%s)'); params.append(paises)
+    if tipo!='Todos': where.append('k.tipo=%s'); params.append(tipo)
+    for value,expr in [(anio,'k.anio_original'),(nominal,'k.denominacion_original'),(divisa,'k.divisa')]:
+        if value: where.append(f'COALESCE({expr},\'\') ILIKE %s'); params.append('%'+value+'%')
+    if buscar: where.append("concat_ws(' ',k.pais,k.descripcion,k.variante,i.comentarios) ILIKE %s"); params.append('%'+buscar+'%')
+    base=' FROM inventario i JOIN catalogo k ON k.id=i.catalogo_id JOIN colecciones c ON c.id=i.coleccion_id WHERE '+' AND '.join(where)
+    total=consulta('SELECT count(DISTINCT k.id) AS fichas,count(*) AS ejemplares'+base,params).iloc[0]
+    st.caption(f'{fmt(total.fichas)} fichas · {fmt(total.ejemplares)} ejemplares')
+    if not total.fichas: st.info('No hay resultados.'); return
+    vista=st.radio('Vista',['Tarjetas','Tabla'],horizontal=True)
+    limite=24
+    pagina_num=st.number_input('Página',min_value=1,max_value=max(1,(int(total.fichas)+limite-1)//limite),value=1,key='pag_'+hashlib.sha256(repr(params).encode()).hexdigest()[:16])
+    d=consulta("SELECT k.id,k.pais,k.anio_original,k.tipo,k.denominacion_original,k.divisa,count(*) AS cantidad,string_agg(DISTINCT c.nombre, ', ' ORDER BY c.nombre) AS propietarios"+base+' GROUP BY k.id ORDER BY k.pais,k.anio NULLS LAST,k.id LIMIT %s OFFSET %s',params+[limite,(int(pagina_num)-1)*limite])
+    if vista=='Tabla':
+        st.dataframe(d.rename(columns={'id':'Ficha','pais':'País','anio_original':'Año / ceca','tipo':'Tipo','denominacion_original':'Nominal','divisa':'Divisa','cantidad':'Ejemplares','propietarios':'Colecciones'}),hide_index=True,use_container_width=True)
+        seleccionado=st.selectbox('Abrir ficha',d.id.tolist(),format_func=lambda x: f'Ficha {x}')
+        if st.button('Ver ficha'): st.session_state.ficha=int(seleccionado)
+    else:
+        for start in range(0,len(d),4):
+            for col,r in zip(st.columns(4),d.iloc[start:start+4].itertuples()):
+                with col:
+                    with st.container(border=True):
+                        st.markdown('<div style="height:105px;background:#f5f7fa;border-radius:8px;display:grid;place-items:center;color:#68768a;font-size:13px">Sin fotografía</div>',unsafe_allow_html=True)
+                        st.markdown('**'+str(r.pais)+'**')
+                        st.write(f'{r.denominacion_original or ""} {r.divisa or ""} · {r.anio_original or "Sin año"}')
+                        st.caption(f'{fmt(r.cantidad)} ejemplares · {r.propietarios}')
+                        if st.button('Ver ficha',key=f'ficha_{r.id}'): st.session_state.ficha=int(r.id)
+    if st.session_state.get('ficha') in d.id.tolist():
+        fid=st.session_state.ficha
+        st.divider(); st.subheader(f'Ficha {fid}')
+        k=consulta('SELECT * FROM catalogo WHERE id=%s',(fid,)).iloc[0]
+        st.write(f"**{k.pais} · {k.denominacion_original or ''} {k.divisa or ''} · {k.anio_original or ''}**")
+        st.caption('Ceca: '+str(k.ceca or 'No registrada'))
+        ejemplares=consulta('SELECT i.id,c.nombre AS "Colección",i.estado_conservacion AS "Conservación",i.comentarios AS "Comentarios" FROM inventario i JOIN colecciones c ON c.id=i.coleccion_id WHERE i.catalogo_id=%s ORDER BY c.nombre,i.id',(fid,))
+        st.dataframe(ejemplares,hide_index=True,use_container_width=True)
+        st.caption('La ficha muestra todos los ejemplares asociados, incluso los de otras colecciones.')
+        if st.button('Cerrar ficha'): st.session_state.pop('ficha',None); st.rerun()
+
+
 if not st.session_state.get('autenticado',False):
     st.title('Colección numismática')
     with st.form('login'):
@@ -123,11 +204,15 @@ if not st.session_state.get('autenticado',False):
     st.stop()
 with st.sidebar:
     st.title('Numismática')
-    pagina=st.radio('Navegación',['Inicio','Colecciones','Catálogo','Añadir moneda','Importar','Estadísticas'],index=4)
+    pagina=st.radio('Navegación',['Inicio','Colecciones','Catálogo','Añadir moneda','Importar','Estadísticas'],index=0)
     if st.button('Cerrar sesión'):
         st.session_state.clear(); st.rerun()
 if pagina!='Importar':
-    st.title(pagina); st.info('Sección pendiente de desarrollo.'); st.stop()
+    try:
+        catalogo_ui(pagina)
+    except Exception as e:
+        st.error(f'No se pudo consultar el catálogo ({type(e).__name__}).')
+    st.stop()
 st.title('Importar colección')
 st.caption('Revisa tus archivos antes de incorporarlos al catálogo.')
 archivos=st.file_uploader('Archivos originales ODS',type=['ods'],accept_multiple_files=True)
