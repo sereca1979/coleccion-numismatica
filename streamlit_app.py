@@ -521,19 +521,23 @@ def identificacion_ui():
                 ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
                 mensaje.write(f'Buscando {pais} · {n:f} €…')
                 denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
-                # Resolve the issuer from the documented issuer catalogue.
-                emisores=st.session_state.get('numista_emisores')
-                if emisores is None:
-                    respuesta=numista_get('issuers',{'lang':'es'},'automatico')
-                    if not isinstance(respuesta,dict) or not isinstance(respuesta.get('issuers'),list):
-                        motivo='No se pudo obtener el listado de emisores'; break
-                    emisores=respuesta['issuers']; st.session_state['numista_emisores']=emisores
-                nombres_pais={normalizar_numista(pais)}
-                if normalizar_numista(pais)=='alemania': nombres_pais.add('alemania, republica federal de')
-                codigos={i.get('code') for i in emisores if normalizar_numista(i.get('name','')) in nombres_pais and i.get('code')}
-                if len(codigos)!=1:
-                    motivo=f'Emisor no inequívoco: {pais}'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
-                codigo=next(iter(codigos))
+                # Explicit verified issuer code for modern Austrian euro coins.
+                if normalizar_numista(pais)=='austria':
+                    codigo='autriche'
+                else:
+                    # Resolve the issuer from the documented issuer catalogue.
+                    emisores=st.session_state.get('numista_emisores')
+                    if emisores is None:
+                        respuesta=numista_get('issuers',{'lang':'es'},'automatico')
+                        if not isinstance(respuesta,dict) or not isinstance(respuesta.get('issuers'),list):
+                            motivo='No se pudo obtener el listado de emisores'; break
+                        emisores=respuesta['issuers']; st.session_state['numista_emisores']=emisores
+                    nombres_pais={normalizar_numista(pais)}
+                    if normalizar_numista(pais)=='alemania': nombres_pais.add('alemania, republica federal de')
+                    codigos={i.get('code') for i in emisores if normalizar_numista(i.get('name','')) in nombres_pais and i.get('code')}
+                    if len(codigos)!=1:
+                        motivo=f'Emisor no inequívoco: {pais}'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                    codigo=next(iter(codigos))
                 params={'q':denominacion,'issuer':codigo,'lang':'es','count':100,'order':'relevance','object_type':147}
                 todos=[]; total=None; fallo_busqueda=False
                 for pagina_busqueda in range(1,6):
