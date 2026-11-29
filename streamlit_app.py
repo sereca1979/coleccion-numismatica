@@ -2,12 +2,57 @@ import streamlit as st
 import psycopg
 import pandas as pd
 import time
+import hmac
 
 st.set_page_config(
-    page_title="Prueba Neon",
+    page_title="Colección numismática",
     page_icon="🪙",
     layout="wide"
 )
+
+# AUTENTICACIÓN
+
+def comprobar_acceso():
+
+    if st.session_state.get("autenticado", False):
+        return True
+
+    st.title("Colección numismática")
+    st.subheader("Acceso privado")
+
+    with st.form("login"):
+        usuario = st.text_input("Usuario")
+        password = st.text_input("Contraseña", type="password")
+        entrar = st.form_submit_button("Entrar")
+
+    if entrar:
+        usuario_ok = hmac.compare_digest(
+            usuario.encode(),
+            st.secrets["APP_USER"].encode()
+        )
+        password_ok = hmac.compare_digest(
+            password.encode(),
+            st.secrets["APP_PASSWORD"].encode()
+        )
+
+        if usuario_ok and password_ok:
+            st.session_state["autenticado"] = True
+            st.rerun()
+        else:
+            st.error("Usuario o contraseña incorrectos")
+
+    return False
+
+
+if not comprobar_acceso():
+    st.stop()
+
+# APLICACIÓN PROTEGIDA
+
+with st.sidebar:
+    if st.button("Cerrar sesión"):
+        st.session_state.clear()
+        st.rerun()
 
 st.title("Colección numismática")
 st.subheader("Pruebas de conexión con Neon")
@@ -72,7 +117,7 @@ if st.button("Ejecutar pruebas", type="primary"):
 
             conn.commit()
 
-        st.success("Todas las pruebas de base de datos superadas")
+        st.success("Todas las pruebas superadas")
 
     except Exception as e:
-        st.error(f"Error durante las pruebas: {type(e).__name__}")
+        st.error(f"Error: {type(e).__name__}")
