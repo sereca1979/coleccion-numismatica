@@ -502,13 +502,15 @@ def identificacion_ui():
     grupos={}
     for r in d.itertuples():
         grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
-    omitidos=set(consulta("SELECT clave_grupo FROM numista_grupos WHERE estado='revision'").clave_grupo)
+    omitidos=set(consulta("SELECT clave_grupo FROM numista_grupos WHERE estado='revision' AND coalesce(observaciones,'') <> 'Búsqueda incompleta o paginada'").clave_grupo)
     grupos={k:v for k,v in grupos.items() if json.dumps([k[0],str(k[1].normalize()),'EUR','moneda'],ensure_ascii=False) not in omitidos}
     a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
     st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
-    if st.button('Identificar monedas automáticamente',type='primary',disabled=not grupos or uso.total>=1900 or uso.auto>=1700):
+    opciones=list(grupos)
+    elegido=st.selectbox('Grupo para la prueba',opciones,format_func=lambda k:f'{k[0]} · {k[1]:f} €',index=next((i for i,k in enumerate(opciones) if k[0]=='Austria' and k[1]==1),0)) if opciones else None
+    if st.button('Probar identificación de un grupo',type='primary',disabled=not grupos or uso.total>=1900 or uso.auto>=1700):
         progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0
-        lote=list(grupos.items())
+        lote=[(elegido,grupos[elegido])]
         motivo="Procesamiento finalizado"
         st.session_state.pop("auto_mensaje",None)
         st.session_state.pop("numista_error",None)
@@ -518,21 +520,43 @@ def identificacion_ui():
                 clave=json.dumps([pais,str(n.normalize()),'EUR','moneda'],ensure_ascii=False)
                 ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
                 mensaje.write(f'Buscando {pais} · {n:f} €…')
-                denominacion=f'{n*100:f} euro cent' if n<1 else f'{n:f} euro'
-                result=numista_get('types',{'q':f'{pais} {denominacion}','lang':'es','count':100,'order':'relevance','object_type':147},'automatico')
-                if not isinstance(result,dict):
-                    motivo=st.session_state.get('numista_error','Respuesta de búsqueda inesperada')
-                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
-                todos=result.get('types',[])
-                if not isinstance(todos,list) or not isinstance(result.get('count'),int) or result['count']>len(todos):
-                    ejecutar("UPDATE numista_grupos SET estado='revision',observaciones='Búsqueda incompleta o paginada' WHERE clave_grupo=%s",(clave,)); motivo=f'Búsqueda incompleta: {pais} · {n:f} €'; break
+                denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
+                # Resolve the issuer from the documented issuer catalogue.
+                emisores=st.session_state.get('numista_emisores')
+                if emisores is None:
+                    respuesta=numista_get('issuers',{'lang':'es'},'automatico')
+                    if not isinstance(respuesta,dict) or not isinstance(respuesta.get('issuers'),list):
+                        motivo='No se pudo obtener el listado de emisores'; break
+                    emisores=respuesta['issuers']; st.session_state['numista_emisores']=emisores
+                nombres_pais={normalizar_numista(pais)}
+                if normalizar_numista(pais)=='alemania': nombres_pais.add('alemania, republica federal de')
+                codigos={i.get('code') for i in emisores if normalizar_numista(i.get('name','')) in nombres_pais and i.get('code')}
+                if len(codigos)!=1:
+                    motivo=f'Emisor no inequívoco: {pais}'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                codigo=next(iter(codigos))
+                params={'q':denominacion,'issuer':codigo,'lang':'es','count':100,'order':'relevance','object_type':147}
+                todos=[]; total=None; fallo_busqueda=False
+                for pagina_busqueda in range(1,6):
+                    result=numista_get('types',{**params,'page':pagina_busqueda},'automatico')
+                    if not isinstance(result,dict) or not isinstance(result.get('types'),list) or not isinstance(result.get('count'),int):
+                        fallo_busqueda=True; break
+                    if total is None: total=result['count']
+                    if total!=result['count']: fallo_busqueda=True; break
+                    todos.extend(result['types'])
+                    if len(todos)>=total: break
+                    if not result['types']: fallo_busqueda=True; break
+                if fallo_busqueda or total is None or len(todos)!=total or len({i.get('id') for i in todos})!=total:
+                    motivo='Búsqueda incompleta; no se han vinculado fichas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
                 aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
                 nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
-                items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and normalizar_numista((i.get('issuer') or {}).get('name','')) in nombres]
+                items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and (i.get('issuer') or {}).get('code')==codigo]
                 # Never auto-link if an unverified title from the same issuer could hide another type.
-                incierto=any(normalizar_numista((i.get('issuer') or {}).get('name','')) in nombres and nominal_euro_titulo(i.get('title','')) is None for i in todos)
+                incierto=any((i.get('issuer') or {}).get('code')==codigo and nominal_euro_titulo(i.get('title','')) is None for i in todos)
                 emisiones={}; fallo=False
+                if len(items)>20:
+                    motivo=f'Demasiados candidatos ({len(items)}); prueba detenida para ahorrar consultas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
                 for i in items:
+                    if not any(pd.notna(r.anio) and (i.get('min_year') is None or int(r.anio)>=i['min_year']) and (i.get('max_year') is None or int(r.anio)<=i['max_year']) for r in filas): continue
                     ref=int(i['id']); issues=numista_get(f'types/{ref}/issues',{'lang':'es'},'automatico')
                     if not isinstance(issues,list): fallo=True; break
                     if not issues: incierto=True
@@ -572,7 +596,7 @@ def identificacion_ui():
     ultimo=consulta("SELECT pais,valor_nominal,estado,observaciones FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 1")
     if not ultimo.empty:
         u=ultimo.iloc[0]; st.caption(f'Último grupo registrado: {u.pais} · {u.valor_nominal} EUR · {u.estado}. {texto(u.observaciones)}')
-    st.caption('Una pulsación procesa los grupos de euros pendientes hasta el límite de consultas o un error. El progreso se guarda por grupo. El contador no incluye peticiones externas ni anteriores a su instalación.')
+    st.caption('Esta versión procesa únicamente el grupo seleccionado para validar el motor. El progreso se guarda por grupo. El contador no incluye peticiones externas ni anteriores a su instalación.')
 
 
 def numista_ui():
