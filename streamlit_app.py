@@ -365,7 +365,10 @@ def catalogo_ui(pagina):
     a,b,c=st.columns(3)
     anio=a.text_input('Año o ceca'); nominal=b.text_input('Valor nominal'); divisa=c.text_input('Divisa')
     buscar=st.text_input('Buscar por país, descripción o comentarios')
+    identificacion=st.radio('Identificación Numista',['Todas','Identificadas','Pendientes de identificar'],horizontal=True)
     where=['c.nombre = ANY(%s)']; params=[propietarios]
+    if identificacion=='Identificadas': where.append("coalesce(trim(k.referencia_numista),'')<>''")
+    elif identificacion=='Pendientes de identificar': where.append("coalesce(trim(k.referencia_numista),'')=''")
     if paises: where.append('k.pais = ANY(%s)'); params.append(paises)
     if tipo!='Todos': where.append('k.tipo=%s'); params.append(tipo)
     for value,expr in [(anio,'k.anio_original'),(nominal,'k.denominacion_original'),(divisa,'k.divisa')]:
@@ -381,17 +384,40 @@ def catalogo_ui(pagina):
     limite=24
     st.caption(f'{(int(total.fichas)+limite-1)//limite} páginas')
     pagina_num=st.number_input('Página',min_value=1,max_value=max(1,(int(total.fichas)+limite-1)//limite),value=1,key='pag_'+hashlib.sha256(repr(params).encode()).hexdigest()[:16])
-    d=consulta("SELECT k.id,k.pais,k.anio_original,k.tipo,k.denominacion_original,k.divisa,count(*) AS cantidad,string_agg(DISTINCT c.nombre, ', ' ORDER BY c.nombre) AS propietarios"+base+' GROUP BY k.id ORDER BY '+orden_sql+' LIMIT %s OFFSET %s',params+[limite,(int(pagina_num)-1)*limite])
+    d=consulta("SELECT k.id,k.pais,k.anio_original,k.tipo,k.denominacion_original,k.divisa,k.referencia_numista,count(*) AS cantidad,string_agg(DISTINCT c.nombre, ', ' ORDER BY c.nombre) AS propietarios"+base+' GROUP BY k.id ORDER BY '+orden_sql+' LIMIT %s OFFSET %s',params+[limite,(int(pagina_num)-1)*limite])
     if vista=='Tabla':
-        st.dataframe(d.rename(columns={'id':'Ficha','pais':'País','anio_original':'Año / ceca','tipo':'Tipo','denominacion_original':'Nominal','divisa':'Divisa','cantidad':'Ejemplares','propietarios':'Colecciones'}),hide_index=True,use_container_width=True)
+        tabla=d.copy()
+        tabla['referencia_numista']=tabla['referencia_numista'].map(lambda x: 'Identificada' if texto(x) else 'Pendiente')
+        st.dataframe(tabla.rename(columns={'id':'Ficha','pais':'País','anio_original':'Año / ceca','tipo':'Tipo','denominacion_original':'Nominal','divisa':'Divisa','cantidad':'Ejemplares','propietarios':'Colecciones','referencia_numista':'Numista'}),hide_index=True,use_container_width=True)
         seleccionado=st.selectbox('Abrir ficha',d.id.tolist(),format_func=lambda x: f'Ficha {x}')
         if st.button('Ver ficha'): st.session_state.ficha=int(seleccionado)
     else:
+        referencias=list(dict.fromkeys(texto(x) for x in d.referencia_numista if texto(x).isdigit()))
+        cache=st.session_state.setdefault('numista_fotos_cache',{})
+        faltantes=[x for x in referencias if x not in cache]
+        if faltantes:
+            with st.spinner('Cargando fotografías de referencia de Numista…'):
+                for ref in faltantes:
+                    detalle=numista_get('types/'+ref,{'lang':'es'},'automatico')
+                    if not isinstance(detalle,dict): break
+                    cache[ref]=detalle
         for start in range(0,len(d),4):
             for col,r in zip(st.columns(4),d.iloc[start:start+4].itertuples()):
                 with col:
                     with st.container(border=True):
-                        st.markdown('<div style="height:105px;background:#f5f7fa;border-radius:8px;display:grid;place-items:center;color:#68768a;font-size:13px">Sin fotografía</div>',unsafe_allow_html=True)
+                        ref=texto(r.referencia_numista)
+                        detalle=cache.get(ref,{})
+                        fotos=0
+                        for lado, columna in zip(('obverse','reverse'),st.columns(2)):
+                            datos=detalle.get(lado) or {}
+                            url=datos.get('thumbnail') or datos.get('picture')
+                            if isinstance(url,str) and url.startswith('https://'):
+                                columna.image(url,caption='Anverso' if lado=='obverse' else 'Reverso')
+                                if datos.get('picture_copyright'): columna.caption(str(datos['picture_copyright']))
+                                fotos+=1
+                        if fotos: st.caption('Fotografías de referencia · Numista')
+                        else: st.caption('Sin fotografía disponible' if ref else 'Pendiente de identificar')
+                        if ref: st.caption('Referencia Numista '+ref)
                         st.markdown('**'+str(r.pais)+'**')
                         st.write(f'{r.denominacion_original or ""} {r.divisa or ""} · {r.anio_original or "Sin año"}')
                         st.caption(f'{fmt(r.cantidad)} ejemplares · {r.propietarios}')
@@ -404,9 +430,12 @@ def catalogo_ui(pagina):
         st.caption('Ceca: '+str(k.ceca or 'No registrada'))
         if texto(k.referencia_numista).isdigit():
             st.markdown(f'[Ver moneda en Numista](https://en.numista.com/catalogue/pieces{int(k.referencia_numista)}.html)')
-            if st.button('Ver fotografías y características de referencia',key=f'ref_{fid}'):
-                st.session_state[f'ref_data_{fid}']=numista_get('types/'+str(int(k.referencia_numista)),{'lang':'es'},'manual')
-            detalle=st.session_state.get(f'ref_data_{fid}')
+            ref=texto(k.referencia_numista)
+            cache=st.session_state.setdefault('numista_fotos_cache',{})
+            if ref not in cache and st.button('Ver fotografías y características de referencia',key=f'ref_{fid}'):
+                resultado=numista_get('types/'+ref,{'lang':'es'},'manual')
+                if isinstance(resultado,dict): cache[ref]=resultado
+            detalle=cache.get(ref)
             if isinstance(detalle,dict):
                 for col,lado in zip(st.columns(2),['obverse','reverse']):
                     datos=detalle.get(lado) or {}; url=datos.get('picture') or datos.get('thumbnail')
