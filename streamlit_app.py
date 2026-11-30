@@ -489,7 +489,7 @@ def nominal_euro_titulo(titulo):
     if m.group(2):
         a,b=fracciones[m.group(2)]; n+=Decimal(a)/Decimal(b)
     unidad=m.group(3).lower()
-    return n/100 if 'cent' in unidad or 'cént' in unidad else n
+    return n/100 if 'cent' in normalizar_numista(unidad) else n
 
 
 def normalizar_numista(s):
@@ -550,18 +550,69 @@ def resolver_emisor_euro(pais):
     return tuple(sorted(candidatos)), detalle
 
 
+def nominal_numista(item):
+    valor=item.get('value')
+    if isinstance(valor,dict):
+        moneda=valor.get('currency') or {}
+        codigo=moneda.get('code') if isinstance(moneda,dict) else moneda
+        if str(codigo).upper()=='EUR' and valor.get('numeric_value') is not None:
+            try: return Decimal(str(valor['numeric_value']))
+            except InvalidOperation: pass
+    return nominal_euro_titulo(item.get('title',''))
+
+
+def coincide_anio(item, anio):
+    if pd.isna(anio): return False
+    try:
+        return (item.get('min_year') is None or int(anio)>=int(item['min_year'])) and (item.get('max_year') is None or int(anio)<=int(item['max_year']))
+    except (ValueError,TypeError): return True
+
+
+def candidatos_ficha(items, emisiones, anio, ceca, descripcion):
+    if pd.isna(anio): return [], False
+    matches=[]
+    for item in items:
+        ref=int(item['id'])
+        for issue in emisiones.get(ref,[]):
+            year=issue.get('gregorian_year') or issue.get('year')
+            if str(year)!=str(int(anio)): continue
+            marca=texto(ceca).upper()
+            if marca and str(issue.get('mint_letter') or '').strip().upper()!=marca: continue
+            matches.append(ref); break
+    # Special designs: only propose candidates; never guess translations.
+    return sorted(set(matches)), len(set(matches))==1 and not texto(descripcion)
+
+
+def cache_numista(path, params):
+    st.session_state.pop('numista_error',None)
+    clave=json.dumps([path,params],sort_keys=True,ensure_ascii=False)
+    with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS numista_cache_v3 (clave TEXT PRIMARY KEY, datos JSONB NOT NULL, fecha TIMESTAMPTZ NOT NULL DEFAULT now())")
+            cur.execute("DELETE FROM numista_cache_v3 WHERE fecha < now()-interval '30 days'")
+            cur.execute("SELECT datos FROM numista_cache_v3 WHERE clave=%s",(clave,))
+            row=cur.fetchone()
+    if row: return row[0]
+    result=numista_get(path,params,'automatico')
+    if result is not None:
+        with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO numista_cache_v3(clave,datos) VALUES (%s,%s::jsonb) ON CONFLICT(clave) DO UPDATE SET datos=EXCLUDED.datos,fecha=now()",(clave,json.dumps(result)))
+    return result
+
+
 def identificacion_ui():
     st.title('Identificar monedas')
-    st.caption('La aplicación busca y guarda las coincidencias claras. Las dudas quedan pendientes.')
+    st.caption('Datos de referencia de Numista en caché privada durante 30 días. Las coincidencias ambiguas quedan pendientes.')
     uso=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE modo='automatico') AS auto FROM numista_consultas WHERE fecha >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""").iloc[0]
     resumen=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE coalesce(trim(referencia_numista),'')<>'') AS vinculadas FROM catalogo""").iloc[0]
-    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR (n.estado='revision' AND n.candidatos='[]'::jsonb)) ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
+    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR n.estado='revision') ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
     grupos={}
     for r in d.itertuples():
         grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
     estados=consulta("SELECT clave_grupo,estado FROM numista_grupos")
     procesados=set(estados.loc[estados.estado=='procesado','clave_grupo'])
-    def clave_de(k): return json.dumps([k[0],str(k[1].normalize()),'EUR','moneda'],ensure_ascii=False)
+    def clave_de(k): return json.dumps([k[0],str(k[1].normalize()),'EUR','moneda','v3'],ensure_ascii=False)
     grupos={k:v for k,v in grupos.items() if clave_de(k) not in procesados}
     a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
     st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
@@ -574,7 +625,7 @@ def identificacion_ui():
     if modo=='Automático': st.caption(f'{len(disponibles)} grupos disponibles para continuar; {len(grupos)-len(disponibles)} errores anteriores reservados para revisión.')
     if st.button('Identificar monedas automáticamente' if modo=='Automático' else 'Probar identificación de un grupo',type='primary',disabled=not grupos or (modo=='Automático' and not disponibles) or uso.total>=1900 or uso.auto>=1700):
         progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0; omitidos_lote=0
-        lote=disponibles[:15] if modo=='Automático' else [(elegido,grupos[elegido])]
+        lote=disponibles if modo=='Automático' else [(elegido,grupos[elegido])]
         motivo="Lote finalizado; pulsa de nuevo para continuar" if modo=='Automático' else "Procesamiento finalizado"
         st.session_state.pop("auto_mensaje",None)
         st.session_state.pop("numista_error",None)
@@ -584,13 +635,13 @@ def identificacion_ui():
         def get_lote(path,params):
             k=(path,tuple(sorted(params.items())))
             if k not in cache_lote:
-                resultado=numista_get(path,params,'automatico')
+                resultado=cache_numista(path,params)
                 if resultado is not None: cache_lote[k]=resultado
                 return resultado
             return cache_lote[k]
         try:
             for pos,((pais,n),filas) in enumerate(lote):
-                clave=json.dumps([pais,str(n.normalize()),'EUR','moneda'],ensure_ascii=False)
+                clave=json.dumps([pais,str(n.normalize()),'EUR','moneda','v3'],ensure_ascii=False)
                 ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
                 mensaje.write(f'Grupo {pos+1}/{len(lote)} · {pais} · {n:f} €…')
                 denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
@@ -628,12 +679,12 @@ def identificacion_ui():
                 todos=list(por_id.values())
                 aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
                 nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
-                items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and (i.get('issuer') or {}).get('code') in codigos]
+                items=[i for i in todos if nominal_numista(i)==n and (i.get('issuer') or {}).get('code') in codigos]
                 # Never auto-link if an unverified title from the same issuer could hide another type.
-                incierto=any((i.get('issuer') or {}).get('code') in codigos and nominal_euro_titulo(i.get('title','')) is None for i in todos)
+                incierto=any((i.get('issuer') or {}).get('code') in codigos and nominal_numista(i) is None for i in todos)
                 emisiones={}; fallo=False
                 items=[i for i in items if any(pd.notna(r.anio) and (i.get('min_year') is None or int(r.anio)>=i['min_year']) and (i.get('max_year') is None or int(r.anio)<=i['max_year']) for r in filas)]
-                if len(items)>20:
+                if len(items)>100:
                     motivo=f'Demasiados candidatos ({len(items)}); prueba detenida para ahorrar consultas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
                     omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Procesamiento finalizado'; continue
                 for i in items:
@@ -652,21 +703,20 @@ def identificacion_ui():
                     with conn.cursor() as cur:
                         cur.execute('SELECT id FROM numista_grupos WHERE clave_grupo=%s',(clave,)); gid=cur.fetchone()[0]
                         for r in filas:
-                            matches=[]
-                            for ref,issues in emisiones.items():
-                                if pd.notna(r.anio) and any(str(i.get('year'))==str(int(r.anio)) and (not texto(r.ceca) or str(i.get('mint_letter') or '').strip().upper()==texto(r.ceca).upper()) for i in issues): matches.append(ref)
-                            # Only type-level links; variants and special designs require review.
-                            claro=len(matches)==1 and not incierto and not texto(r.variante) and '(' not in pais
+                            matches, claro=candidatos_ficha(items,emisiones,r.anio,r.ceca,texto(r.variante) or (pais if '(' in pais else ''))
+                            # Unparsed types only block a match if their date range overlaps.
+                            incierto_ficha=any(nominal_numista(i) is None and coincide_anio(i,r.anio) for i in todos)
+                            claro=claro and not incierto_ficha and all(emisiones.get(int(i['id'])) for i in items if coincide_anio(i,r.anio))
                             estado='confirmada' if claro else 'revision'
                             cur.execute("SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE",(int(r.id),)); actual=cur.fetchone()
                             if not actual or (actual[0] or '').strip(): continue
-                            cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO UPDATE SET grupo_id=EXCLUDED.grupo_id,estado=EXCLUDED.estado,referencia_propuesta=EXCLUDED.referencia_propuesta,referencia_confirmada=EXCLUDED.referencia_confirmada,candidatos=EXCLUDED.candidatos,metodo=EXCLUDED.metodo WHERE numista_identificaciones.estado='revision' AND numista_identificaciones.candidatos='[]'::jsonb",(int(r.id),gid,estado,str(matches[0]) if len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_euro_v2'))
+                            cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO UPDATE SET grupo_id=EXCLUDED.grupo_id,estado=EXCLUDED.estado,referencia_propuesta=EXCLUDED.referencia_propuesta,referencia_confirmada=EXCLUDED.referencia_confirmada,candidatos=EXCLUDED.candidatos,metodo=EXCLUDED.metodo WHERE numista_identificaciones.estado='revision'",(int(r.id),gid,estado,str(matches[0]) if len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_euro_v3'))
                             if cur.rowcount!=1: continue
                             if claro:
                                 cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
                             else: dudas+=1
                         cur.execute("UPDATE numista_grupos SET estado='procesado',observaciones=NULL WHERE id=%s",(gid,))
-                st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'codigos_emisor':list(codigos),'titulos_inciertos':incierto,'titulos_no_interpretados':[i.get('title') for i in todos if (i.get('issuer') or {}).get('code') in codigos and nominal_euro_titulo(i.get('title','')) is None]}
+                st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'codigos_emisor':list(codigos),'titulos_inciertos':incierto,'titulos_no_interpretados':[i.get('title') for i in todos if (i.get('issuer') or {}).get('code') in codigos and nominal_numista(i) is None]}
                 progreso.progress((pos+1)/len(lote))
         except Exception as e:
             motivo='Error interno: '+type(e).__name__
@@ -680,11 +730,14 @@ def identificacion_ui():
         with st.expander('Diagnóstico de la última prueba'):
             st.json(st.session_state['numista_diagnostico'])
     pendientes=consulta("SELECT c.id,c.pais,c.anio_original,c.valor_nominal,n.candidatos FROM numista_identificaciones n JOIN catalogo c ON c.id=n.catalogo_id WHERE n.estado='revision' AND coalesce(trim(c.referencia_numista),'')='' ORDER BY c.id")
-    st.caption(f'{len(pendientes)} fichas necesitan revisión. No se han modificado.')
+    st.caption(f'{len(pendientes)} fichas necesitan revisión. No se han modificado sus referencias.')
+    if not pendientes.empty:
+        with st.expander('Fichas pendientes y candidatos Numista'):
+            st.dataframe(pendientes,hide_index=True,use_container_width=True)
     ultimo=consulta("SELECT pais,valor_nominal,estado,observaciones FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 1")
     if not ultimo.empty:
         u=ultimo.iloc[0]; st.caption(f'Último grupo registrado: {u.pais} · {u.valor_nominal} EUR · {u.estado}. {texto(u.observaciones)}')
-    st.caption('El modo automático procesa hasta 15 grupos por pulsación y guarda el progreso por grupo. Omite errores locales y se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
+    st.caption('El modo automático procesa los grupos disponibles y guarda el progreso por grupo. Omite errores locales y se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
 
 
 def numista_ui():
