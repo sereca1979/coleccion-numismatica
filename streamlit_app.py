@@ -480,11 +480,14 @@ def numista_get(path, params, modo):
 
 
 def nominal_euro_titulo(titulo):
-    # Filtro conservador: solo títulos con denominación explícita.
-    m=re.match(r'^\s*(\d+(?:[.,]\d+)?)\s+(euro\s+cents?|c[eé]ntimos?(?:\s+de\s+euro)?|euros?)\b', str(titulo), re.I)
+    # Reconocer también fracciones Unicode sin confundir 1½ con 1.
+    m=re.match(r'^\s*(\d+(?:[.,]\d+)?)(?:\s*([½¼¾⅓⅔⅛⅜⅝⅞]))?\s+(euro\s+cents?|c[eé]ntimos?(?:\s+de\s+euro)?|euros?)\b', str(titulo), re.I)
     if not m: return None
     n=Decimal(m.group(1).replace(',', '.'))
-    unidad=m.group(2).lower()
+    fracciones={'½':(1,2),'¼':(1,4),'¾':(3,4),'⅓':(1,3),'⅔':(2,3),'⅛':(1,8),'⅜':(3,8),'⅝':(5,8),'⅞':(7,8)}
+    if m.group(2):
+        a,b=fracciones[m.group(2)]; n+=Decimal(a)/Decimal(b)
+    unidad=m.group(3).lower()
     return n/100 if 'cent' in unidad or 'cént' in unidad else n
 
 
@@ -586,7 +589,7 @@ def identificacion_ui():
                                 cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
                             else: dudas+=1
                         cur.execute("UPDATE numista_grupos SET estado='procesado',observaciones=NULL WHERE id=%s",(gid,))
-                st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'titulos_inciertos':incierto}
+                st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'titulos_inciertos':incierto,'titulos_no_interpretados':[i.get('title') for i in todos if (i.get('issuer') or {}).get('code')==codigo and nominal_euro_titulo(i.get('title','')) is None]}
                 progreso.progress((pos+1)/len(lote))
         except Exception as e:
             motivo='Error interno: '+type(e).__name__
