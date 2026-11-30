@@ -601,8 +601,61 @@ def cache_numista(path, params):
     return result
 
 
+def revision_local_numista():
+    st.subheader('Revisión local de candidatos')
+    st.caption('No consume consultas Numista. Una coincidencia única es una propuesta, no una confirmación.')
+    filas=consulta("""SELECT c.id,c.pais,c.anio_original,c.valor_nominal,c.ceca,c.variante,n.candidatos FROM catalogo c JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE n.estado='revision' AND coalesce(trim(c.referencia_numista),'')='' ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
+    titulos={}
+    cache=consulta("SELECT datos FROM numista_cache_v3 WHERE fecha > now()-interval '30 days'") if consulta("SELECT to_regclass('numista_cache_v3') IS NOT NULL AS existe").iloc[0].existe else pd.DataFrame()
+    for datos in cache.get('datos',[]):
+        if isinstance(datos,dict):
+            for item in datos.get('types',[]):
+                if isinstance(item,dict) and item.get('id') is not None:
+                    titulos[str(item['id'])]=item.get('title','')
+    registros=[]; opciones={}
+    for r in filas.itertuples():
+        ids=sorted({str(x) for x in r.candidatos if str(x).isdigit() and int(x)>0}) if isinstance(r.candidatos,list) else []
+        if not ids: continue
+        opciones[int(r.id)]=ids
+        registros.append({'ID':int(r.id),'País':r.pais,'Año':r.anio_original,'Nominal':float(r.valor_nominal),'Ceca':texto(r.ceca),'Variante':texto(r.variante),'Candidatos':len(ids),'Referencias':' | '.join(x+' '+titulos.get(x,'') for x in ids),'Elegir':ids[0] if len(ids)==1 else '', 'Confirmar':False})
+    if not registros:
+        st.info('No hay candidatos guardados para revisar.'); return
+    df=pd.DataFrame(registros)
+    a,b,c=st.columns(3); a.metric('Con candidatos',len(df)); b.metric('Candidato único',int((df.Candidatos==1).sum())); c.metric('Sin candidatos',len(filas)-len(df))
+    filtro=st.radio('Mostrar',['Candidato único','Varios candidatos','Todos'],horizontal=True,key='local_filtro')
+    vista=df[df.Candidatos==1] if filtro=='Candidato único' else df[df.Candidatos>1] if filtro=='Varios candidatos' else df
+    st.caption('Comprueba las referencias en Numista antes de marcar Confirmar. Para varias coincidencias, escribe el ID elegido. Las fichas no marcadas no cambian.')
+    edit=st.data_editor(vista,hide_index=True,use_container_width=True,disabled=[x for x in df.columns if x not in ('Elegir','Confirmar')],column_config={'Elegir':st.column_config.TextColumn('ID Numista'),'Confirmar':st.column_config.CheckboxColumn('Confirmar')},key='revision_local_'+filtro)
+    ref=st.selectbox('Abrir referencia para comprobar',sorted({x for ids in opciones.values() for x in ids},key=int),format_func=lambda x:x+' '+titulos.get(x,''),key='local_ref')
+    st.link_button('Ver ficha en Numista','https://en.numista.com/catalogue/pieces'+ref+'.html')
+    if st.button('Guardar únicamente las fichas confirmadas',key='local_guardar'):
+        seleccion=edit[edit.Confirmar==True]
+        if seleccion.empty: st.warning('No has confirmado ninguna ficha.'); return
+        if any(str(r.Elegir).strip() not in opciones[int(r.ID)] for r in seleccion.itertuples()):
+            st.error('Alguna referencia elegida no pertenece a sus candidatos. No se ha guardado nada.'); return
+        try:
+            with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+                with conn.cursor() as cur:
+                    for r in seleccion.itertuples():
+                        ref=str(r.Elegir).strip(); fid=int(r.ID)
+                        cur.execute('SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE',(fid,)); actual=cur.fetchone()
+                        if not actual or (actual[0] or '').strip(): raise ValueError('Ficha modificada')
+                        cur.execute("SELECT candidatos FROM numista_identificaciones WHERE catalogo_id=%s AND estado='revision' FOR UPDATE",(fid,)); actual=cur.fetchone()
+                        if not actual or ref not in {str(x) for x in actual[0]}: raise ValueError('Candidatos modificados')
+                        cur.execute("UPDATE numista_identificaciones SET estado='confirmada',referencia_confirmada=%s,referencia_propuesta=%s,metodo='revision_local_manual' WHERE catalogo_id=%s",(ref,ref,fid))
+                        cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(ref,fid))
+            st.session_state['local_resultado']=f'{len(seleccion)} fichas confirmadas sin consultas API.'
+        except Exception as e:
+            st.error('No se guardó el lote: '+type(e).__name__); return
+        st.rerun()
+
+
 def identificacion_ui():
     st.title('Identificar monedas')
+    if st.session_state.get('local_resultado'): st.success(st.session_state.pop('local_resultado'))
+    if st.radio('Método',['Revisión local (sin API)','Búsqueda Numista'],horizontal=True,key='metodo_identificacion')=='Revisión local (sin API)':
+        revision_local_numista()
+        return
     st.caption('Datos de referencia de Numista en caché privada durante 30 días. Las coincidencias ambiguas quedan pendientes.')
     uso=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE modo='automatico') AS auto FROM numista_consultas WHERE fecha >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""").iloc[0]
     resumen=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE coalesce(trim(referencia_numista),'')<>'') AS vinculadas FROM catalogo""").iloc[0]
