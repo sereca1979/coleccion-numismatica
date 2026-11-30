@@ -546,7 +546,7 @@ def resolver_emisor_euro(pais):
                 if isinstance(i.get(campo),list): recorrer(i[campo])
     for lista in cache.values(): recorrer(lista)
     detalle={'pais':pais,'alias':sorted(nombres),'candidatos':{k:sorted(v) for k,v in candidatos.items()}}
-    return (next(iter(candidatos)) if len(candidatos)==1 else None), detalle
+    return tuple(sorted(candidatos)), detalle
 
 
 def identificacion_ui():
@@ -554,7 +554,7 @@ def identificacion_ui():
     st.caption('La aplicación busca y guarda las coincidencias claras. Las dudas quedan pendientes.')
     uso=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE modo='automatico') AS auto FROM numista_consultas WHERE fecha >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""").iloc[0]
     resumen=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE coalesce(trim(referencia_numista),'')<>'') AS vinculadas FROM catalogo""").iloc[0]
-    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR (n.estado='revision' AND n.candidatos='[]'::jsonb AND coalesce(n.metodo,'')<>'tipo_euro_v2')) ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
+    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR (n.estado='revision' AND n.candidatos='[]'::jsonb)) ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
     grupos={}
     for r in d.itertuples():
         grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
@@ -578,29 +578,37 @@ def identificacion_ui():
                 ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
                 mensaje.write(f'Buscando {pais} · {n:f} €…')
                 denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
-                codigo, diagnostico_emisor=resolver_emisor_euro(pais)
+                codigos, diagnostico_emisor=resolver_emisor_euro(pais)
                 st.session_state['numista_diagnostico']=diagnostico_emisor
-                if not codigo:
+                if not codigos:
                     motivo=f'Emisor no inequívoco: {pais}'
                     ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
-                params={'q':denominacion,'issuer':codigo,'lang':'en','count':100,'order':'relevance','object_type':147}
-                todos=[]; total=None; fallo_busqueda=False
-                for pagina_busqueda in range(1,6):
-                    result=numista_get('types',{**params,'page':pagina_busqueda},'automatico')
-                    if not isinstance(result,dict) or not isinstance(result.get('types'),list) or not isinstance(result.get('count'),int):
+                params={'q':denominacion,'lang':'en','count':100,'order':'relevance','object_type':147}
+                por_id={}; fallo_busqueda=False
+                for codigo in codigos:
+                    encontrados=[]; total=None
+                    for pagina_busqueda in range(1,6):
+                        result=numista_get('types',{**params,'issuer':codigo,'page':pagina_busqueda},'automatico')
+                        if not isinstance(result,dict) or not isinstance(result.get('types'),list) or not isinstance(result.get('count'),int):
+                            fallo_busqueda=True; break
+                        if total is None: total=result['count']
+                        if total!=result['count']: fallo_busqueda=True; break
+                        encontrados.extend(result['types'])
+                        if len(encontrados)>=total: break
+                        if not result['types']: fallo_busqueda=True; break
+                    if fallo_busqueda or total is None or len(encontrados)!=total or len({i.get('id') for i in encontrados})!=total:
                         fallo_busqueda=True; break
-                    if total is None: total=result['count']
-                    if total!=result['count']: fallo_busqueda=True; break
-                    todos.extend(result['types'])
-                    if len(todos)>=total: break
-                    if not result['types']: fallo_busqueda=True; break
-                if fallo_busqueda or total is None or len(todos)!=total or len({i.get('id') for i in todos})!=total:
+                    for i in encontrados:
+                        if (i.get('issuer') or {}).get('code') in codigos:
+                            por_id[i['id']]=i
+                if fallo_busqueda:
                     motivo='Búsqueda incompleta; no se han vinculado fichas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                todos=list(por_id.values())
                 aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
                 nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
-                items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and (i.get('issuer') or {}).get('code')==codigo]
+                items=[i for i in todos if nominal_euro_titulo(i.get('title',''))==n and (i.get('issuer') or {}).get('code') in codigos]
                 # Never auto-link if an unverified title from the same issuer could hide another type.
-                incierto=any((i.get('issuer') or {}).get('code')==codigo and nominal_euro_titulo(i.get('title','')) is None for i in todos)
+                incierto=any((i.get('issuer') or {}).get('code') in codigos and nominal_euro_titulo(i.get('title','')) is None for i in todos)
                 emisiones={}; fallo=False
                 if len(items)>20:
                     motivo=f'Demasiados candidatos ({len(items)}); prueba detenida para ahorrar consultas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
@@ -631,7 +639,7 @@ def identificacion_ui():
                                 cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
                             else: dudas+=1
                         cur.execute("UPDATE numista_grupos SET estado='procesado',observaciones=NULL WHERE id=%s",(gid,))
-                st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'titulos_inciertos':incierto,'titulos_no_interpretados':[i.get('title') for i in todos if (i.get('issuer') or {}).get('code')==codigo and nominal_euro_titulo(i.get('title','')) is None]}
+                st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'codigos_emisor':list(codigos),'titulos_inciertos':incierto,'titulos_no_interpretados':[i.get('title') for i in todos if (i.get('issuer') or {}).get('code') in codigos and nominal_euro_titulo(i.get('title','')) is None]}
                 progreso.progress((pos+1)/len(lote))
         except Exception as e:
             motivo='Error interno: '+type(e).__name__
