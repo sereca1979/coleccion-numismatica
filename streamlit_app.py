@@ -496,17 +496,70 @@ def normalizar_numista(s):
     return ' '.join(''.join(c for c in unicodedata.normalize('NFKD',str(s).lower()) if not unicodedata.combining(c)).split())
 
 
+def resolver_emisor_euro(pais):
+    # Match modern euro issuers only, never guess from a substring.
+    equivalencias = {
+        'alemania': ('Germany', 'Germany, Federal Republic of', 'Allemagne', 'Alemania, República Federal de'),
+        'austria': ('Austria', 'Autriche'),
+        'belgica': ('Belgium', 'Belgique', 'Bélgica'),
+        'chipre': ('Cyprus', 'Chypre'), 'croacia': ('Croatia', 'Croatie'),
+        'eslovaquia': ('Slovakia', 'Slovaquie'), 'eslovenia': ('Slovenia', 'Slovénie'),
+        'espana': ('Spain', 'Espagne'), 'estonia': ('Estonia', 'Estonie'),
+        'finlandia': ('Finland', 'Finlande'), 'francia': ('France',),
+        'grecia': ('Greece', 'Grèce'), 'irlanda': ('Ireland', 'Irlande'),
+        'italia': ('Italy', 'Italie'), 'letonia': ('Latvia', 'Lettonie'),
+        'lituania': ('Lithuania', 'Lituanie'), 'luxemburgo': ('Luxembourg',),
+        'malta': ('Malta', 'Malte'), 'paises bajos': ('Netherlands', 'Pays-Bas'),
+        'holanda': ('Netherlands', 'Pays-Bas', 'Países Bajos'),
+        'portugal': ('Portugal',), 'andorra': ('Andorra', 'Andorre'),
+        'monaco': ('Monaco',), 'san marino': ('San Marino', 'Saint-Marin'),
+        'vaticano': ('Vatican City', 'Vatican', 'Ciudad del Vaticano', 'Vatican City State'),
+        'ciudad del vaticano': ('Vatican City', 'Vatican', 'Vatican City State'),
+        'bulgaria': ('Bulgaria', 'Bulgarie'),
+    }
+    clave=normalizar_numista(pais)
+    # Historical or commemorative qualifiers are not silently removed.
+    nombres={clave, *(normalizar_numista(x) for x in equivalencias.get(clave,()))}
+    with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS numista_emisores_cache (idioma TEXT PRIMARY KEY, datos JSONB NOT NULL, actualizado TIMESTAMPTZ NOT NULL DEFAULT now())")
+            cur.execute("SELECT idioma,datos FROM numista_emisores_cache WHERE actualizado > now()-interval '30 days'")
+            cache=dict(cur.fetchall())
+    for idioma in ('es','en'):
+        if idioma not in cache:
+            respuesta=numista_get('issuers',{'lang':idioma},'automatico')
+            if respuesta is None: return None, {'error':st.session_state.get('numista_error','Consulta fallida')}
+            lista=respuesta.get('issuers') if isinstance(respuesta,dict) else respuesta
+            if not isinstance(lista,list): return None, {'error':'Formato inesperado de emisores'}
+            with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("INSERT INTO numista_emisores_cache(idioma,datos) VALUES (%s,%s::jsonb) ON CONFLICT(idioma) DO UPDATE SET datos=EXCLUDED.datos,actualizado=now()",(idioma,json.dumps(lista)))
+            cache[idioma]=lista
+    candidatos={}
+    def recorrer(lista):
+        for i in lista:
+            if not isinstance(i,dict): continue
+            codigo=i.get('code'); nombre=i.get('name','')
+            if codigo and (normalizar_numista(nombre) in nombres or normalizar_numista(codigo) in nombres):
+                candidatos.setdefault(codigo,set()).add(str(nombre))
+            for campo in ('children','issuers','sub_issuers'):
+                if isinstance(i.get(campo),list): recorrer(i[campo])
+    for lista in cache.values(): recorrer(lista)
+    detalle={'pais':pais,'alias':sorted(nombres),'candidatos':{k:sorted(v) for k,v in candidatos.items()}}
+    return (next(iter(candidatos)) if len(candidatos)==1 else None), detalle
+
+
 def identificacion_ui():
     st.title('Identificar monedas')
     st.caption('La aplicación busca y guarda las coincidencias claras. Las dudas quedan pendientes.')
     uso=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE modo='automatico') AS auto FROM numista_consultas WHERE fecha >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""").iloc[0]
     resumen=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE coalesce(trim(referencia_numista),'')<>'') AS vinculadas FROM catalogo""").iloc[0]
-    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR (c.pais='Austria' AND c.valor_nominal=1 AND n.estado='revision' AND n.candidatos='[]'::jsonb)) ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
+    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR (n.estado='revision' AND n.candidatos='[]'::jsonb AND coalesce(n.metodo,'')<>'tipo_euro_v2')) ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
     grupos={}
     for r in d.itertuples():
         grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
     omitidos=set(consulta("SELECT clave_grupo FROM numista_grupos WHERE estado='revision' AND coalesce(observaciones,'') <> 'Búsqueda incompleta o paginada'").clave_grupo)
-    grupos={k:v for k,v in grupos.items() if json.dumps([k[0],str(k[1].normalize()),'EUR','moneda'],ensure_ascii=False) not in omitidos}
+    # Allow retry of previously rejected groups with empty candidate lists.
     a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
     st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
     opciones=list(grupos)
@@ -517,6 +570,7 @@ def identificacion_ui():
         motivo="Procesamiento finalizado"
         st.session_state.pop("auto_mensaje",None)
         st.session_state.pop("numista_error",None)
+        st.session_state.pop('numista_diagnostico',None)
         clave=None
         try:
             for pos,((pais,n),filas) in enumerate(lote):
@@ -524,23 +578,11 @@ def identificacion_ui():
                 ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
                 mensaje.write(f'Buscando {pais} · {n:f} €…')
                 denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
-                # Explicit verified issuer code for modern Austrian euro coins.
-                if normalizar_numista(pais)=='austria':
-                    codigo='autriche'
-                else:
-                    # Resolve the issuer from the documented issuer catalogue.
-                    emisores=st.session_state.get('numista_emisores')
-                    if emisores is None:
-                        respuesta=numista_get('issuers',{'lang':'es'},'automatico')
-                        if not isinstance(respuesta,dict) or not isinstance(respuesta.get('issuers'),list):
-                            motivo='No se pudo obtener el listado de emisores'; break
-                        emisores=respuesta['issuers']; st.session_state['numista_emisores']=emisores
-                    nombres_pais={normalizar_numista(pais)}
-                    if normalizar_numista(pais)=='alemania': nombres_pais.add('alemania, republica federal de')
-                    codigos={i.get('code') for i in emisores if normalizar_numista(i.get('name','')) in nombres_pais and i.get('code')}
-                    if len(codigos)!=1:
-                        motivo=f'Emisor no inequívoco: {pais}'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
-                    codigo=next(iter(codigos))
+                codigo, diagnostico_emisor=resolver_emisor_euro(pais)
+                st.session_state['numista_diagnostico']=diagnostico_emisor
+                if not codigo:
+                    motivo=f'Emisor no inequívoco: {pais}'
+                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
                 params={'q':denominacion,'issuer':codigo,'lang':'en','count':100,'order':'relevance','object_type':147}
                 todos=[]; total=None; fallo_busqueda=False
                 for pagina_busqueda in range(1,6):
@@ -583,7 +625,7 @@ def identificacion_ui():
                             estado='confirmada' if claro else 'revision'
                             cur.execute("SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE",(int(r.id),)); actual=cur.fetchone()
                             if not actual or (actual[0] or '').strip(): continue
-                            cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO UPDATE SET grupo_id=EXCLUDED.grupo_id,estado=EXCLUDED.estado,referencia_propuesta=EXCLUDED.referencia_propuesta,referencia_confirmada=EXCLUDED.referencia_confirmada,candidatos=EXCLUDED.candidatos,metodo=EXCLUDED.metodo WHERE numista_identificaciones.estado='revision' AND numista_identificaciones.candidatos='[]'::jsonb",(int(r.id),gid,estado,str(matches[0]) if len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_euro'))
+                            cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO UPDATE SET grupo_id=EXCLUDED.grupo_id,estado=EXCLUDED.estado,referencia_propuesta=EXCLUDED.referencia_propuesta,referencia_confirmada=EXCLUDED.referencia_confirmada,candidatos=EXCLUDED.candidatos,metodo=EXCLUDED.metodo WHERE numista_identificaciones.estado='revision' AND numista_identificaciones.candidatos='[]'::jsonb",(int(r.id),gid,estado,str(matches[0]) if len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_euro_v2'))
                             if cur.rowcount!=1: continue
                             if claro:
                                 cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
