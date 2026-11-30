@@ -558,15 +558,18 @@ def identificacion_ui():
     grupos={}
     for r in d.itertuples():
         grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
-    omitidos=set(consulta("SELECT clave_grupo FROM numista_grupos WHERE estado='revision' AND coalesce(observaciones,'') <> 'Búsqueda incompleta o paginada'").clave_grupo)
-    # Allow retry of previously rejected groups with empty candidate lists.
+    estados=consulta("SELECT clave_grupo,estado FROM numista_grupos")
+    procesados=set(estados.loc[estados.estado=='procesado','clave_grupo'])
+    def clave_de(k): return json.dumps([k[0],str(k[1].normalize()),'EUR','moneda'],ensure_ascii=False)
+    grupos={k:v for k,v in grupos.items() if clave_de(k) not in procesados}
     a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
     st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
     opciones=list(grupos)
-    elegido=st.selectbox('Grupo para la prueba',opciones,format_func=lambda k:f'{k[0]} · {k[1]:f} €',index=next((i for i,k in enumerate(opciones) if k[0]=='Austria' and k[1]==1),0)) if opciones else None
-    if st.button('Probar identificación de un grupo',type='primary',disabled=not grupos or uso.total>=1900 or uso.auto>=1700):
-        progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0
-        lote=[(elegido,grupos[elegido])]
+    modo=st.radio('Modo de procesamiento',['Automático','Un grupo'],horizontal=True)
+    elegido=st.selectbox('Grupo',opciones,format_func=lambda k:f'{k[0]} · {k[1]:f} €') if opciones and modo=='Un grupo' else None
+    if st.button('Identificar monedas automáticamente' if modo=='Automático' else 'Probar identificación de un grupo',type='primary',disabled=not grupos or uso.total>=1900 or uso.auto>=1700):
+        progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0; omitidos_lote=0
+        lote=list(grupos.items()) if modo=='Automático' else [(elegido,grupos[elegido])]
         motivo="Procesamiento finalizado"
         st.session_state.pop("auto_mensaje",None)
         st.session_state.pop("numista_error",None)
@@ -576,13 +579,15 @@ def identificacion_ui():
             for pos,((pais,n),filas) in enumerate(lote):
                 clave=json.dumps([pais,str(n.normalize()),'EUR','moneda'],ensure_ascii=False)
                 ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
-                mensaje.write(f'Buscando {pais} · {n:f} €…')
+                mensaje.write(f'Grupo {pos+1}/{len(lote)} · {pais} · {n:f} €…')
                 denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
                 codigos, diagnostico_emisor=resolver_emisor_euro(pais)
                 st.session_state['numista_diagnostico']=diagnostico_emisor
                 if not codigos:
                     motivo=f'Emisor no inequívoco: {pais}'
-                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
+                    if diagnostico_emisor.get('error'): break
+                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Procesamiento finalizado'; continue
                 params={'q':denominacion,'lang':'en','count':100,'order':'relevance','object_type':147}
                 por_id={}; fallo_busqueda=False
                 for codigo in codigos:
@@ -611,7 +616,8 @@ def identificacion_ui():
                 incierto=any((i.get('issuer') or {}).get('code') in codigos and nominal_euro_titulo(i.get('title','')) is None for i in todos)
                 emisiones={}; fallo=False
                 if len(items)>20:
-                    motivo=f'Demasiados candidatos ({len(items)}); prueba detenida para ahorrar consultas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                    motivo=f'Demasiados candidatos ({len(items)}); prueba detenida para ahorrar consultas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
+                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Procesamiento finalizado'; continue
                 for i in items:
                     if not any(pd.notna(r.anio) and (i.get('min_year') is None or int(r.anio)>=i['min_year']) and (i.get('max_year') is None or int(r.anio)<=i['max_year']) for r in filas): continue
                     ref=int(i['id']); issues=numista_get(f'types/{ref}/issues',{'lang':'es'},'automatico')
@@ -646,7 +652,7 @@ def identificacion_ui():
             if clave:
                 try: ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
                 except Exception: pass
-        st.session_state['auto_mensaje']=f'{motivo}. {vinculadas} fichas vinculadas y {dudas} pendientes de revisión en esta ejecución.'
+        st.session_state['auto_mensaje']=f'{motivo}. {vinculadas} fichas vinculadas y {dudas} pendientes de revisión en esta ejecución. {omitidos_lote} grupos omitidos.'
         st.rerun()
     if st.session_state.get('auto_mensaje'): st.info(st.session_state['auto_mensaje'])
     if st.session_state.get('numista_diagnostico'):
@@ -657,7 +663,7 @@ def identificacion_ui():
     ultimo=consulta("SELECT pais,valor_nominal,estado,observaciones FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 1")
     if not ultimo.empty:
         u=ultimo.iloc[0]; st.caption(f'Último grupo registrado: {u.pais} · {u.valor_nominal} EUR · {u.estado}. {texto(u.observaciones)}')
-    st.caption('Esta versión procesa únicamente el grupo seleccionado para validar el motor. El progreso se guarda por grupo. El contador no incluye peticiones externas ni anteriores a su instalación.')
+    st.caption('El modo automático procesa los grupos pendientes y guarda el progreso por grupo. Se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
 
 
 def numista_ui():
