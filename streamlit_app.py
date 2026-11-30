@@ -451,6 +451,7 @@ def catalogo_ui(pagina):
 
 def numista_get(path, params, modo):
     import requests
+    st.session_state.pop('numista_error',None)
     # Reserve a request before contacting the remote service; shared across sessions.
     try:
         with psycopg.connect(st.secrets['DATABASE_URL'], connect_timeout=15) as conn:
@@ -517,8 +518,8 @@ def resolver_emisor_euro(pais):
         'ciudad del vaticano': ('Vatican City', 'Vatican', 'Vatican City State'),
         'bulgaria': ('Bulgaria', 'Bulgarie'),
     }
-    clave=normalizar_numista(pais)
-    # Historical or commemorative qualifiers are not silently removed.
+    clave=normalizar_numista(pais.split('(',1)[0])
+    # Only resolve the issuer; the full label remains for conservative matching.
     nombres={clave, *(normalizar_numista(x) for x in equivalencias.get(clave,()))}
     with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
         with conn.cursor() as cur:
@@ -564,17 +565,29 @@ def identificacion_ui():
     grupos={k:v for k,v in grupos.items() if clave_de(k) not in procesados}
     a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
     st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
+    errores=set(estados.loc[estados.estado=='error','clave_grupo'])
     opciones=list(grupos)
     modo=st.radio('Modo de procesamiento',['Automático','Un grupo'],horizontal=True)
     elegido=st.selectbox('Grupo',opciones,format_func=lambda k:f'{k[0]} · {k[1]:f} €') if opciones and modo=='Un grupo' else None
-    if st.button('Identificar monedas automáticamente' if modo=='Automático' else 'Probar identificación de un grupo',type='primary',disabled=not grupos or uso.total>=1900 or uso.auto>=1700):
+    reintentar=st.checkbox('Reintentar también grupos con error',value=False) if modo=='Automático' else True
+    disponibles=[(k,v) for k,v in grupos.items() if reintentar or clave_de(k) not in errores]
+    if modo=='Automático': st.caption(f'{len(disponibles)} grupos disponibles para continuar; {len(grupos)-len(disponibles)} errores anteriores reservados para revisión.')
+    if st.button('Identificar monedas automáticamente' if modo=='Automático' else 'Probar identificación de un grupo',type='primary',disabled=not grupos or (modo=='Automático' and not disponibles) or uso.total>=1900 or uso.auto>=1700):
         progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0; omitidos_lote=0
-        lote=list(grupos.items()) if modo=='Automático' else [(elegido,grupos[elegido])]
-        motivo="Procesamiento finalizado"
+        lote=disponibles[:15] if modo=='Automático' else [(elegido,grupos[elegido])]
+        motivo="Lote finalizado; pulsa de nuevo para continuar" if modo=='Automático' else "Procesamiento finalizado"
         st.session_state.pop("auto_mensaje",None)
         st.session_state.pop("numista_error",None)
         st.session_state.pop('numista_diagnostico',None)
         clave=None
+        cache_lote={}
+        def get_lote(path,params):
+            k=(path,tuple(sorted(params.items())))
+            if k not in cache_lote:
+                resultado=numista_get(path,params,'automatico')
+                if resultado is not None: cache_lote[k]=resultado
+                return resultado
+            return cache_lote[k]
         try:
             for pos,((pais,n),filas) in enumerate(lote):
                 clave=json.dumps([pais,str(n.normalize()),'EUR','moneda'],ensure_ascii=False)
@@ -590,12 +603,13 @@ def identificacion_ui():
                     omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Procesamiento finalizado'; continue
                 params={'q':denominacion,'lang':'en','count':100,'order':'relevance','object_type':147}
                 por_id={}; fallo_busqueda=False
+                detalle_fallo=''
                 for codigo in codigos:
                     encontrados=[]; total=None
                     for pagina_busqueda in range(1,6):
-                        result=numista_get('types',{**params,'issuer':codigo,'page':pagina_busqueda},'automatico')
+                        result=get_lote('types',{**params,'issuer':codigo,'page':pagina_busqueda})
                         if not isinstance(result,dict) or not isinstance(result.get('types'),list) or not isinstance(result.get('count'),int):
-                            fallo_busqueda=True; break
+                            fallo_busqueda=True; detalle_fallo=st.session_state.get('numista_error') or 'Formato inesperado de búsqueda'; break
                         if total is None: total=result['count']
                         if total!=result['count']: fallo_busqueda=True; break
                         encontrados.extend(result['types'])
@@ -607,7 +621,10 @@ def identificacion_ui():
                         if (i.get('issuer') or {}).get('code') in codigos:
                             por_id[i['id']]=i
                 if fallo_busqueda:
-                    motivo='Búsqueda incompleta; no se han vinculado fichas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                    motivo='Búsqueda incompleta: '+(detalle_fallo or 'Paginación o recuento no verificable'); ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
+                    st.session_state['numista_diagnostico']={**diagnostico_emisor,'error':motivo}
+                    if st.session_state.get('numista_error'): break
+                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Lote finalizado'; continue
                 todos=list(por_id.values())
                 aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
                 nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
@@ -615,18 +632,22 @@ def identificacion_ui():
                 # Never auto-link if an unverified title from the same issuer could hide another type.
                 incierto=any((i.get('issuer') or {}).get('code') in codigos and nominal_euro_titulo(i.get('title','')) is None for i in todos)
                 emisiones={}; fallo=False
+                items=[i for i in items if any(pd.notna(r.anio) and (i.get('min_year') is None or int(r.anio)>=i['min_year']) and (i.get('max_year') is None or int(r.anio)<=i['max_year']) for r in filas)]
                 if len(items)>20:
                     motivo=f'Demasiados candidatos ({len(items)}); prueba detenida para ahorrar consultas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
                     omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Procesamiento finalizado'; continue
                 for i in items:
                     if not any(pd.notna(r.anio) and (i.get('min_year') is None or int(r.anio)>=i['min_year']) and (i.get('max_year') is None or int(r.anio)<=i['max_year']) for r in filas): continue
-                    ref=int(i['id']); issues=numista_get(f'types/{ref}/issues',{'lang':'es'},'automatico')
+                    ref=int(i['id']); issues=get_lote(f'types/{ref}/issues',{'lang':'es'})
                     if not isinstance(issues,list): fallo=True; break
                     if not issues: incierto=True
                     emisiones[ref]=issues
                 if fallo:
                     motivo=st.session_state.get('numista_error','Formato inesperado de emisiones')
-                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave)); break
+                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
+                    st.session_state['numista_diagnostico']={**diagnostico_emisor,'error':motivo}
+                    if st.session_state.get('numista_error'): break
+                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Lote finalizado'; continue
                 with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
                     with conn.cursor() as cur:
                         cur.execute('SELECT id FROM numista_grupos WHERE clave_grupo=%s',(clave,)); gid=cur.fetchone()[0]
@@ -663,7 +684,7 @@ def identificacion_ui():
     ultimo=consulta("SELECT pais,valor_nominal,estado,observaciones FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 1")
     if not ultimo.empty:
         u=ultimo.iloc[0]; st.caption(f'Último grupo registrado: {u.pais} · {u.valor_nominal} EUR · {u.estado}. {texto(u.observaciones)}')
-    st.caption('El modo automático procesa los grupos pendientes y guarda el progreso por grupo. Se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
+    st.caption('El modo automático procesa hasta 15 grupos por pulsación y guarda el progreso por grupo. Omite errores locales y se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
 
 
 def numista_ui():
