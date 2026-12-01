@@ -1,4 +1,6 @@
 import hmac
+import time
+import logging
 import hashlib
 import json
 from decimal import Decimal, InvalidOperation
@@ -395,10 +397,10 @@ def catalogo_ui(pagina):
         referencias=list(dict.fromkeys(texto(x) for x in d.referencia_numista if texto(x).isdigit()))
         cache=st.session_state.setdefault('numista_fotos_cache',{})
         faltantes=[x for x in referencias if x not in cache]
-        if faltantes:
+        if faltantes and st.button('Cargar fotografías de referencia (puede consumir consultas)',key='cargar_fotos_catalogo'):
             with st.spinner('Cargando fotografías de referencia de Numista…'):
                 for ref in faltantes:
-                    detalle=numista_get('types/'+ref,{'lang':'es'},'automatico')
+                    detalle=cache_numista('types/'+ref,{'lang':'es'})
                     if not isinstance(detalle,dict): break
                     cache[ref]=detalle
         for start in range(0,len(d),4):
@@ -497,7 +499,7 @@ def normalizar_numista(s):
     return ' '.join(''.join(c for c in unicodedata.normalize('NFKD',str(s).lower()) if not unicodedata.combining(c)).split())
 
 
-def resolver_emisor_euro(pais):
+def resolver_emisor_euro(pais, antes_consulta=None):
     # Match modern euro issuers only, never guess from a substring.
     equivalencias = {
         'alemania': ('Germany', 'Germany, Federal Republic of', 'Allemagne', 'Alemania, República Federal de'),
@@ -528,6 +530,7 @@ def resolver_emisor_euro(pais):
             cache=dict(cur.fetchall())
     for idioma in ('es','en'):
         if idioma not in cache:
+            if antes_consulta: antes_consulta()
             respuesta=numista_get('issuers',{'lang':idioma},'automatico')
             if respuesta is None: return None, {'error':st.session_state.get('numista_error','Consulta fallida')}
             lista=respuesta.get('issuers') if isinstance(respuesta,dict) else respuesta
@@ -583,7 +586,7 @@ def candidatos_ficha(items, emisiones, anio, ceca, descripcion):
     return sorted(set(matches)), len(set(matches))==1 and not texto(descripcion)
 
 
-def cache_numista(path, params):
+def cache_numista(path, params, antes_consulta=None):
     st.session_state.pop('numista_error',None)
     clave=json.dumps([path,params],sort_keys=True,ensure_ascii=False)
     with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
@@ -593,6 +596,7 @@ def cache_numista(path, params):
             cur.execute("SELECT datos FROM numista_cache_v3 WHERE clave=%s",(clave,))
             row=cur.fetchone()
     if row: return row[0]
+    if antes_consulta: antes_consulta()
     result=numista_get(path,params,'automatico')
     if result is not None:
         with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
@@ -650,6 +654,15 @@ def revision_local_numista():
         st.rerun()
 
 
+class PausaNumista(Exception):
+    pass
+
+
+def comprobar_presupuesto(inicio, consultas, ahora=None):
+    if consultas >= 12 or (time.monotonic() if ahora is None else ahora)-inicio >= 45:
+        raise PausaNumista('Pausa controlada; el progreso y la caché se conservan')
+
+
 def identificacion_ui():
     st.title('Identificar monedas')
     if st.session_state.get('local_resultado'): st.success(st.session_state.pop('local_resultado'))
@@ -685,20 +698,28 @@ def identificacion_ui():
         st.session_state.pop('numista_diagnostico',None)
         clave=None
         cache_lote={}
+        inicio=time.monotonic()
+        consultas_nuevas=0
+        def antes_consulta():
+            nonlocal consultas_nuevas
+            comprobar_presupuesto(inicio, consultas_nuevas)
+            consultas_nuevas+=1
         def get_lote(path,params):
             k=(path,tuple(sorted(params.items())))
             if k not in cache_lote:
-                resultado=cache_numista(path,params)
+                resultado=cache_numista(path,params,antes_consulta)
                 if resultado is not None: cache_lote[k]=resultado
                 return resultado
             return cache_lote[k]
         try:
             for pos,((pais,n),filas) in enumerate(lote):
+                clave=None
+                comprobar_presupuesto(inicio, consultas_nuevas)
                 clave=json.dumps([pais,str(n.normalize()),'EUR','moneda','v3'],ensure_ascii=False)
                 ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
                 mensaje.write(f'Grupo {pos+1}/{len(lote)} · {pais} · {n:f} €…')
                 denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
-                codigos, diagnostico_emisor=resolver_emisor_euro(pais)
+                codigos, diagnostico_emisor=resolver_emisor_euro(pais,antes_consulta)
                 st.session_state['numista_diagnostico']=diagnostico_emisor
                 if not codigos:
                     motivo=f'Emisor no inequívoco: {pais}'
@@ -771,7 +792,13 @@ def identificacion_ui():
                         cur.execute("UPDATE numista_grupos SET estado='procesado',observaciones=NULL WHERE id=%s",(gid,))
                 st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'codigos_emisor':list(codigos),'titulos_inciertos':incierto,'titulos_no_interpretados':[i.get('title') for i in todos if (i.get('issuer') or {}).get('code') in codigos and nominal_numista(i) is None]}
                 progreso.progress((pos+1)/len(lote))
+        except PausaNumista as e:
+            motivo=str(e)
+            if clave:
+                try: ejecutar("UPDATE numista_grupos SET observaciones=%s WHERE clave_grupo=%s AND estado='en_curso'",(motivo,clave))
+                except Exception: logging.exception("No se pudo registrar la pausa")
         except Exception as e:
+            logging.exception('Fallo interno durante identificación Numista')
             motivo='Error interno: '+type(e).__name__
             if clave:
                 try: ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
@@ -790,7 +817,7 @@ def identificacion_ui():
     ultimo=consulta("SELECT pais,valor_nominal,estado,observaciones FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 1")
     if not ultimo.empty:
         u=ultimo.iloc[0]; st.caption(f'Último grupo registrado: {u.pais} · {u.valor_nominal} EUR · {u.estado}. {texto(u.observaciones)}')
-    st.caption('El modo automático procesa los grupos disponibles y guarda el progreso por grupo. Omite errores locales y se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
+    st.caption('Cada ejecución admite hasta 12 consultas nuevas y comprueba un presupuesto de 45 segundos antes de iniciar otro grupo o consulta. Pulsa de nuevo para continuar; las respuestas guardadas se reutilizan. Omite errores locales y se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
 
 
 def numista_ui():
