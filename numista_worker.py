@@ -182,6 +182,14 @@ def cache_numista(path, params, antes_consulta=None):
 class PausaNumista(Exception): pass
 
 def run():
+    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR n.estado='revision') ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
+    grupos={}
+    for r in d.itertuples():
+        grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
+    estados=consulta("SELECT clave_grupo,estado FROM numista_grupos")
+    procesados=set(estados.loc[estados.estado=='procesado','clave_grupo'])
+    def clave_de(k): return json.dumps([k[0],str(k[1].normalize()),'EUR','moneda','v3'],ensure_ascii=False)
+    grupos={k:v for k,v in grupos.items() if clave_de(k) not in procesados}
     errores=set(estados.loc[estados.estado=='error','clave_grupo'])
     lote=[(k,v) for k,v in grupos.items() if clave_de(k) not in errores]
     vinculadas=dudas=omitidos_lote=0
@@ -261,7 +269,7 @@ def run():
                 state['numista_diagnostico']={**diagnostico_emisor,'error':motivo}
                 if state.get('numista_error'): raise PausaNumista('Consulta remota interrumpida')
                 omitidos_lote+=1; pass; motivo='Lote finalizado'; continue
-            with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
+            with psycopg.connect(os.environ['DATABASE_URL'],connect_timeout=15) as conn:
                 with conn.cursor() as cur:
                     cur.execute('SELECT id FROM numista_grupos WHERE clave_grupo=%s',(clave,)); gid=cur.fetchone()[0]
                     for r in filas:
