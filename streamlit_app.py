@@ -632,6 +632,17 @@ def revision_local_numista():
     edit=st.data_editor(vista,hide_index=True,use_container_width=True,disabled=[x for x in df.columns if x not in ('Elegir','Confirmar')],column_config={'Elegir':st.column_config.TextColumn('ID Numista'),'Confirmar':st.column_config.CheckboxColumn('Confirmar')},key='revision_local_'+filtro)
     ref=st.selectbox('Abrir referencia para comprobar',sorted({x for ids in opciones.values() for x in ids},key=int),format_func=lambda x:x+' '+titulos.get(x,''),key='local_ref')
     st.link_button('Ver ficha en Numista','https://en.numista.com/catalogue/pieces'+ref+'.html')
+    if st.button('Mostrar fotografías de referencia',key='revision_fotos'):
+        detail=numista_get('types/'+ref,{'lang':'es'},'manual')
+        if isinstance(detail,dict): st.session_state['revision_foto_detalle']=(ref,detail)
+    guardado=st.session_state.get('revision_foto_detalle')
+    if guardado and guardado[0]==ref:
+        for col,lado in zip(st.columns(2),('obverse','reverse')):
+            info=guardado[1].get(lado) or {}
+            url=info.get('picture') or info.get('thumbnail')
+            if isinstance(url,str) and url.startswith('https://'): col.image(url,caption=lado+' · Numista')
+            else: col.caption('Imagen no disponible')
+
     if st.button('Guardar únicamente las fichas confirmadas',key='local_guardar'):
         seleccion=edit[edit.Confirmar==True]
         if seleccion.empty: st.warning('No has confirmado ninguna ficha.'); return
@@ -666,158 +677,27 @@ def comprobar_presupuesto(inicio, consultas, ahora=None):
 def identificacion_ui():
     st.title('Identificar monedas')
     if st.session_state.get('local_resultado'): st.success(st.session_state.pop('local_resultado'))
-    if st.radio('Método',['Revisión local (sin API)','Búsqueda Numista'],horizontal=True,key='metodo_identificacion')=='Revisión local (sin API)':
-        revision_local_numista()
-        return
-    st.caption('Datos de referencia de Numista en caché privada durante 30 días. Las coincidencias ambiguas quedan pendientes.')
-    uso=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE modo='automatico') AS auto FROM numista_consultas WHERE fecha >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""").iloc[0]
     resumen=consulta("""SELECT count(*) AS total,count(*) FILTER (WHERE coalesce(trim(referencia_numista),'')<>'') AS vinculadas FROM catalogo""").iloc[0]
-    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE upper(trim(c.divisa))='EUR' AND c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR n.estado='revision') ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
-    grupos={}
-    for r in d.itertuples():
-        grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal))),[]).append(r)
-    estados=consulta("SELECT clave_grupo,estado FROM numista_grupos")
-    procesados=set(estados.loc[estados.estado=='procesado','clave_grupo'])
-    def clave_de(k): return json.dumps([k[0],str(k[1].normalize()),'EUR','moneda','v3'],ensure_ascii=False)
-    grupos={k:v for k,v in grupos.items() if clave_de(k) not in procesados}
-    a,b,c=st.columns(3); a.metric('Fichas identificadas',f'{resumen.vinculadas} / {resumen.total}'); b.metric('Grupos pendientes (euros)',len(grupos)); c.metric('Consultas del mes',f'{uso.total} / 1900')
-    st.progress(float(resumen.vinculadas/resumen.total) if resumen.total else 0.)
-    errores=set(estados.loc[estados.estado=='error','clave_grupo'])
-    opciones=list(grupos)
-    modo=st.radio('Modo de procesamiento',['Automático','Un grupo'],horizontal=True)
-    elegido=st.selectbox('Grupo',opciones,format_func=lambda k:f'{k[0]} · {k[1]:f} €') if opciones and modo=='Un grupo' else None
-    reintentar=st.checkbox('Reintentar también grupos con error',value=False) if modo=='Automático' else True
-    disponibles=[(k,v) for k,v in grupos.items() if reintentar or clave_de(k) not in errores]
-    if modo=='Automático': st.caption(f'{len(disponibles)} grupos disponibles para continuar; {len(grupos)-len(disponibles)} errores anteriores reservados para revisión.')
-    if st.button('Identificar monedas automáticamente' if modo=='Automático' else 'Probar identificación de un grupo',type='primary',disabled=not grupos or (modo=='Automático' and not disponibles) or uso.total>=1900 or uso.auto>=1700):
-        progreso=st.progress(0.); mensaje=st.empty(); vinculadas=0; dudas=0; omitidos_lote=0
-        lote=disponibles if modo=='Automático' else [(elegido,grupos[elegido])]
-        motivo="Lote finalizado; pulsa de nuevo para continuar" if modo=='Automático' else "Procesamiento finalizado"
-        st.session_state.pop("auto_mensaje",None)
-        st.session_state.pop("numista_error",None)
-        st.session_state.pop('numista_diagnostico',None)
-        clave=None
-        cache_lote={}
-        inicio=time.monotonic()
-        consultas_nuevas=0
-        def antes_consulta():
-            nonlocal consultas_nuevas
-            comprobar_presupuesto(inicio, consultas_nuevas)
-            consultas_nuevas+=1
-        def get_lote(path,params):
-            k=(path,tuple(sorted(params.items())))
-            if k not in cache_lote:
-                resultado=cache_numista(path,params,antes_consulta)
-                if resultado is not None: cache_lote[k]=resultado
-                return resultado
-            return cache_lote[k]
+    uso=consulta("""SELECT count(*) AS total FROM numista_consultas WHERE fecha >= date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'""").iloc[0]
+    a,b,c=st.columns(3)
+    a.metric('Identificadas',int(resumen.vinculadas)); b.metric('Catálogo',int(resumen.total)); c.metric('Consultas del mes',int(uso.total))
+    st.info('El motor se ejecuta diariamente en segundo plano. Las monedas no euro compatibles generan candidatos para revisión; no se confirman automáticamente.')
+    if st.button('Procesar ahora', key='worker_dispatch'):
         try:
-            for pos,((pais,n),filas) in enumerate(lote):
-                clave=None
-                comprobar_presupuesto(inicio, consultas_nuevas)
-                clave=json.dumps([pais,str(n.normalize()),'EUR','moneda','v3'],ensure_ascii=False)
-                ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,'EUR','moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n))
-                mensaje.write(f'Grupo {pos+1}/{len(lote)} · {pais} · {n:f} €…')
-                denominacion=f'{(n*100).normalize():f} euro cent' if n<1 else f'{n.normalize():f} euro'
-                codigos, diagnostico_emisor=resolver_emisor_euro(pais,antes_consulta)
-                st.session_state['numista_diagnostico']=diagnostico_emisor
-                if not codigos:
-                    motivo=f'Emisor no inequívoco: {pais}'
-                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
-                    if diagnostico_emisor.get('error'): break
-                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Procesamiento finalizado'; continue
-                params={'q':denominacion,'lang':'en','count':100,'order':'relevance','object_type':147}
-                por_id={}; fallo_busqueda=False
-                detalle_fallo=''
-                for codigo in codigos:
-                    encontrados=[]; total=None
-                    for pagina_busqueda in range(1,6):
-                        result=get_lote('types',{**params,'issuer':codigo,'page':pagina_busqueda})
-                        if not isinstance(result,dict) or not isinstance(result.get('types'),list) or not isinstance(result.get('count'),int):
-                            fallo_busqueda=True; detalle_fallo=st.session_state.get('numista_error') or 'Formato inesperado de búsqueda'; break
-                        if total is None: total=result['count']
-                        if total!=result['count']: fallo_busqueda=True; break
-                        encontrados.extend(result['types'])
-                        if len(encontrados)>=total: break
-                        if not result['types']: fallo_busqueda=True; break
-                    if fallo_busqueda or total is None or len(encontrados)!=total or len({i.get('id') for i in encontrados})!=total:
-                        fallo_busqueda=True; break
-                    for i in encontrados:
-                        if (i.get('issuer') or {}).get('code') in codigos:
-                            por_id[i['id']]=i
-                if fallo_busqueda:
-                    motivo='Búsqueda incompleta: '+(detalle_fallo or 'Paginación o recuento no verificable'); ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
-                    st.session_state['numista_diagnostico']={**diagnostico_emisor,'error':motivo}
-                    if st.session_state.get('numista_error'): break
-                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Lote finalizado'; continue
-                todos=list(por_id.values())
-                aliases={ 'alemania':{'alemania','alemania, republica federal de','germany','germany, federal republic of'}, 'espana':{'espana','spain'}, 'francia':{'francia','france'} }
-                nombres=aliases.get(normalizar_numista(pais),{normalizar_numista(pais)})
-                items=[i for i in todos if nominal_numista(i)==n and (i.get('issuer') or {}).get('code') in codigos]
-                # Never auto-link if an unverified title from the same issuer could hide another type.
-                incierto=any((i.get('issuer') or {}).get('code') in codigos and nominal_numista(i) is None for i in todos)
-                emisiones={}; fallo=False
-                items=[i for i in items if any(pd.notna(r.anio) and (i.get('min_year') is None or int(r.anio)>=i['min_year']) and (i.get('max_year') is None or int(r.anio)<=i['max_year']) for r in filas)]
-                if len(items)>100:
-                    motivo=f'Demasiados candidatos ({len(items)}); prueba detenida para ahorrar consultas'; ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
-                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Procesamiento finalizado'; continue
-                for i in items:
-                    if not any(pd.notna(r.anio) and (i.get('min_year') is None or int(r.anio)>=i['min_year']) and (i.get('max_year') is None or int(r.anio)<=i['max_year']) for r in filas): continue
-                    ref=int(i['id']); issues=get_lote(f'types/{ref}/issues',{'lang':'es'})
-                    if not isinstance(issues,list): fallo=True; break
-                    if not issues: incierto=True
-                    emisiones[ref]=issues
-                if fallo:
-                    motivo=st.session_state.get('numista_error','Formato inesperado de emisiones')
-                    ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
-                    st.session_state['numista_diagnostico']={**diagnostico_emisor,'error':motivo}
-                    if st.session_state.get('numista_error'): break
-                    omitidos_lote+=1; progreso.progress((pos+1)/len(lote)); motivo='Lote finalizado'; continue
-                with psycopg.connect(st.secrets['DATABASE_URL'],connect_timeout=15) as conn:
-                    with conn.cursor() as cur:
-                        cur.execute('SELECT id FROM numista_grupos WHERE clave_grupo=%s',(clave,)); gid=cur.fetchone()[0]
-                        for r in filas:
-                            matches, claro=candidatos_ficha(items,emisiones,r.anio,r.ceca,texto(r.variante) or (pais if '(' in pais else ''))
-                            # Unparsed types only block a match if their date range overlaps.
-                            incierto_ficha=any(nominal_numista(i) is None and coincide_anio(i,r.anio) for i in todos)
-                            claro=claro and not incierto_ficha and all(emisiones.get(int(i['id'])) for i in items if coincide_anio(i,r.anio))
-                            estado='confirmada' if claro else 'revision'
-                            cur.execute("SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE",(int(r.id),)); actual=cur.fetchone()
-                            if not actual or (actual[0] or '').strip(): continue
-                            cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO UPDATE SET grupo_id=EXCLUDED.grupo_id,estado=EXCLUDED.estado,referencia_propuesta=EXCLUDED.referencia_propuesta,referencia_confirmada=EXCLUDED.referencia_confirmada,candidatos=EXCLUDED.candidatos,metodo=EXCLUDED.metodo WHERE numista_identificaciones.estado='revision'",(int(r.id),gid,estado,str(matches[0]) if len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_euro_v3'))
-                            if cur.rowcount!=1: continue
-                            if claro:
-                                cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
-                            else: dudas+=1
-                        cur.execute("UPDATE numista_grupos SET estado='procesado',observaciones=NULL WHERE id=%s",(gid,))
-                st.session_state['numista_diagnostico']={'resultados':len(todos),'tipos_compatibles':len(items),'emisiones_consultadas':{str(k):len(v) for k,v in emisiones.items()},'titulos':[{'id':i.get('id'),'titulo':i.get('title'),'emisor':(i.get('issuer') or {}).get('code')} for i in todos], 'ejemplos_emisiones':{str(k):v[:2] for k,v in emisiones.items()},'codigos_emisor':list(codigos),'titulos_inciertos':incierto,'titulos_no_interpretados':[i.get('title') for i in todos if (i.get('issuer') or {}).get('code') in codigos and nominal_numista(i) is None]}
-                progreso.progress((pos+1)/len(lote))
-        except PausaNumista as e:
-            motivo=str(e)
-            if clave:
-                try: ejecutar("UPDATE numista_grupos SET observaciones=%s WHERE clave_grupo=%s AND estado='en_curso'",(motivo,clave))
-                except Exception: logging.exception("No se pudo registrar la pausa")
-        except Exception as e:
-            logging.exception('Fallo interno durante identificación Numista')
-            motivo='Error interno: '+type(e).__name__
-            if clave:
-                try: ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
-                except Exception: pass
-        st.session_state['auto_mensaje']=f'{motivo}. {vinculadas} fichas vinculadas y {dudas} pendientes de revisión en esta ejecución. {omitidos_lote} grupos omitidos.'
-        st.rerun()
-    if st.session_state.get('auto_mensaje'): st.info(st.session_state['auto_mensaje'])
-    if st.session_state.get('numista_diagnostico'):
-        with st.expander('Diagnóstico de la última prueba'):
-            st.json(st.session_state['numista_diagnostico'])
-    pendientes=consulta("SELECT c.id,c.pais,c.anio_original,c.valor_nominal,n.candidatos FROM numista_identificaciones n JOIN catalogo c ON c.id=n.catalogo_id WHERE n.estado='revision' AND coalesce(trim(c.referencia_numista),'')='' ORDER BY c.id")
-    st.caption(f'{len(pendientes)} fichas necesitan revisión. No se han modificado sus referencias.')
-    if not pendientes.empty:
-        with st.expander('Fichas pendientes y candidatos Numista'):
-            st.dataframe(pendientes,hide_index=True,use_container_width=True)
-    ultimo=consulta("SELECT pais,valor_nominal,estado,observaciones FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 1")
-    if not ultimo.empty:
-        u=ultimo.iloc[0]; st.caption(f'Último grupo registrado: {u.pais} · {u.valor_nominal} EUR · {u.estado}. {texto(u.observaciones)}')
-    st.caption('Cada ejecución admite hasta 12 consultas nuevas y comprueba un presupuesto de 45 segundos antes de iniciar otro grupo o consulta. Pulsa de nuevo para continuar; las respuestas guardadas se reutilizan. Omite errores locales y se detiene ante fallos de consulta o límites (1700 automáticas, 1900 totales). Los grupos ya procesados no se repiten; las dudas quedan para revisión. El contador no incluye peticiones externas ni anteriores a su instalación.')
+            token=st.secrets.get('GITHUB_WORKER_TOKEN','')
+            if not token:
+                st.warning('Para iniciar inmediatamente desde aquí, configura GITHUB_WORKER_TOKEN. La ejecución diaria no necesita este secreto.')
+            else:
+                import requests
+                respuesta=requests.post('https://api.github.com/repos/sereca1979/coleccion-numismatica/actions/workflows/numista_worker.yml/dispatches',headers={'Authorization':'Bearer '+str(token),'Accept':'application/vnd.github+json'},json={'ref':'main'},timeout=15,allow_redirects=False)
+                if respuesta.status_code==204: st.success('GitHub ha aceptado la solicitud de procesamiento.')
+                else: st.error(f'GitHub no aceptó la solicitud (HTTP {respuesta.status_code}).')
+        except Exception as e: st.error('No se pudo iniciar el procesamiento: '+type(e).__name__)
+    if st.button('Actualizar estado'): st.rerun()
+    grupos=consulta("SELECT pais,valor_nominal,estado,observaciones,ultima_consulta FROM numista_grupos ORDER BY ultima_consulta DESC NULLS LAST LIMIT 20")
+    with st.expander('Últimos grupos procesados'):
+        st.dataframe(grupos,hide_index=True,use_container_width=True)
+    revision_local_numista()
 
 
 def numista_ui():
@@ -826,6 +706,10 @@ def numista_ui():
     st.caption('Consulta externa de referencia · Fuente: Numista. No modifica el inventario.')
     def get(path, params):
         return numista_get(path, params, 'manual')
+    with st.expander('Fotografía para identificación asistida'):
+        foto=st.camera_input('Fotografiar moneda',key='numista_camera')
+        if foto is not None:
+            st.caption('Introduce debajo el país, denominación y año que observes. La fotografía no se reconoce automáticamente ni se envía a Numista.')
     with st.form('numista_search'):
         a,b,c=st.columns(3)
         pais=a.text_input('País','España')
@@ -847,6 +731,11 @@ def numista_ui():
         with st.container(border=True):
             st.subheader(str(item.get('title','Sin título')))
             st.caption(f'N#{item["id"]} · {(item.get("issuer") or {}).get("name","")} · {item.get("min_year", "")}–{item.get("max_year", "")}')
+            existentes=consulta("SELECT c.id,c.pais,c.anio_original,count(i.id) AS ejemplares FROM catalogo c LEFT JOIN inventario i ON i.catalogo_id=c.id WHERE c.referencia_numista=%s GROUP BY c.id,c.pais,c.anio_original",(str(item['id']),))
+            if not existentes.empty:
+                st.write(f'En tu catálogo: {int(existentes.ejemplares.sum())} ejemplares de este tipo (todos los años).')
+                st.dataframe(existentes,hide_index=True)
+            else: st.caption('No hay fichas vinculadas a este tipo; puede haber monedas todavía sin identificar.')
             if st.button('Consultar ficha de referencia',key=f'numista_{item["id"]}'):
                 detail=get('types/'+str(int(item['id'])),{'lang':'es'})
                 if detail is not None: st.session_state.numista_detail=detail
