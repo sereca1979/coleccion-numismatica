@@ -339,6 +339,15 @@ def offline_choice(row, types, issues):
     # Without a description, only ordinary circulation types are safe enough.
     if not desc.strip() and (types[selected].get('object_type') or {}).get('id') != 1: return None
     if special(candidates[selected]): return None
+    # Verify issuer independently of the candidate list; unknown aliases stay in review.
+    from numista_match import norm
+    aliases = {'alemania':'germany federal republic of','brasil':'brazil','croacia':'croatia','dinamarca':'denmark','hungria':'hungary','japon':'japan','noruega':'norway','polonia':'poland','suecia':'sweden','tailandia':'thailand','turquia':'turkey','francia':'france','finlandia':'finland','espana':'spain','italia':'italy','paises bajos':'netherlands'}
+    country = norm(pais.split('(',1)[0])
+    item = types[selected]
+    if norm((item.get('issuer') or {}).get('name','')) != aliases.get(country,country): return None
+    if item.get('category') != 'coin': return None
+    if (item.get('object_type') or {}).get('id') not in (1,2): return None
+    if not coincide_anio(item,row['anio']): return None
     return selected
 
 
@@ -353,16 +362,17 @@ def run_offline():
             rows=cur.fetchall()
     proposals=[(r,offline_choice(r,types,issues)) for r in rows]
     count=0
-    dry=os.environ.get('NUMISTA_APPLY_OFFLINE','0')!='1'
+    dry=os.environ.get('NUMISTA_APPLY_OFFLINE','1')!='1'
     for row,ref in proposals:
         if ref is None: continue
         logging.info('Propuesta local: ficha %s -> %s',row['id'],ref)
         if dry: count+=1; continue
         with psycopg.connect(os.environ['DATABASE_URL'],connect_timeout=15) as conn:
             with conn.cursor() as cur:
-                cur.execute('SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE',(row['id'],))
+                cur.execute('SELECT referencia_numista,pais,anio,ceca,valor_nominal,divisa,variante,descripcion,tipo FROM catalogo WHERE id=%s FOR UPDATE',(row['id'],))
                 actual=cur.fetchone()
-                if not actual or (actual[0] or '').strip(): continue
+                if not actual or (actual[0] or '').strip() or actual[-1]!='moneda': continue
+                if tuple(actual[1:-1]) != tuple(row[k] for k in ('pais','anio','ceca','valor_nominal','divisa','variante','descripcion')): continue
                 cur.execute("""UPDATE numista_identificaciones SET estado='confirmada', referencia_propuesta=%s, referencia_confirmada=%s, metodo='cache_local_v1' WHERE catalogo_id=%s AND estado='revision' AND candidatos=%s::jsonb""",(str(ref),str(ref),row['id'],json.dumps(row['candidatos'])))
                 if cur.rowcount!=1: continue
                 cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(ref),row['id']))
@@ -375,5 +385,4 @@ if __name__ == '__main__':
         if not lock.execute('SELECT pg_try_advisory_lock(713826)').fetchone()[0]:
             raise SystemExit('Ya hay un motor activo')
         run_offline()
-        if os.environ.get("NUMISTA_ALLOW_API") == "1":
-            run()
+        # Remote discovery intentionally disabled in this release.
