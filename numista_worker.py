@@ -7,6 +7,8 @@ import psycopg
 
 logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
 state = {}
+remote_calls = 0
+REMOTE_LIMIT = 25
 def texto(v):
     return '' if pd.isna(v) else str(v).strip()
 
@@ -27,6 +29,9 @@ def ejecutar(sql, params=()):
 
 
 def numista_get(path, params, modo):
+    global remote_calls
+    if remote_calls >= REMOTE_LIMIT:
+        raise PausaNumista("Presupuesto de 25 consultas por ejecución alcanzado")
     import requests
     state.pop('numista_error',None)
     # Reserve a request before contacting the remote service; shared across sessions.
@@ -44,6 +49,7 @@ def numista_get(path, params, modo):
         state['numista_error']='No se pudo reservar la consulta: '+type(e).__name__; logging.error('Consulta no completada'); return None
     status=None; resultado=None
     try:
+        remote_calls += 1
         r=requests.get('https://api.numista.com/v3/'+path,params=params,headers={'Numista-API-Key':str(os.environ['NUMISTA_API_KEY'])},timeout=20,allow_redirects=False)
         status=r.status_code
         if status==200: resultado=r.json()
@@ -101,7 +107,7 @@ def resolver_emisor_euro(pais, antes_consulta=None):
     with psycopg.connect(os.environ['DATABASE_URL'],connect_timeout=15) as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE TABLE IF NOT EXISTS numista_emisores_cache (idioma TEXT PRIMARY KEY, datos JSONB NOT NULL, actualizado TIMESTAMPTZ NOT NULL DEFAULT now())")
-            cur.execute("SELECT idioma,datos FROM numista_emisores_cache WHERE actualizado > now()-interval '30 days'")
+            cur.execute("SELECT idioma,datos FROM numista_emisores_cache")
             cache=dict(cur.fetchall())
     for idioma in ('es','en'):
         if idioma not in cache:
@@ -279,7 +285,7 @@ def run():
                         matches, claro=candidatos_ficha(items,emisiones,r.anio,r.ceca,' '.join(filter(None, [pais.split('(',1)[1].rstrip(')') if '(' in pais else '', texto(r.variante)])))
                         # Unparsed types only block a match if their date range overlaps.
                         incierto_ficha=any((nominal_numista(i) is None if divisa.upper()=='EUR' else not nominal_matches(i,n,divisa)) and coincide_anio(i,r.anio) for i in todos)
-                        claro=divisa.upper()=='EUR' and claro and not incierto_ficha and all(emisiones.get(int(i['id'])) for i in items if coincide_anio(i,r.anio))
+                        claro=False  # All new candidates pass the same offline validation before linking.
                         estado='confirmada' if claro else 'revision'
                         cur.execute("SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE",(int(r.id),)); actual=cur.fetchone()
                         if not actual or (actual[0] or '').strip(): continue
@@ -385,4 +391,7 @@ if __name__ == '__main__':
         if not lock.execute('SELECT pg_try_advisory_lock(713826)').fetchone()[0]:
             raise SystemExit('Ya hay un motor activo')
         run_offline()
-        # Remote discovery intentionally disabled in this release.
+        if os.environ.get('NUMISTA_APPLY_OFFLINE','1') == '1':
+            run()
+            run_offline()
+        logging.info('Consultas remotas realizadas: %s', remote_calls)
