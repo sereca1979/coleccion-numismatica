@@ -169,7 +169,7 @@ def cache_numista(path, params, antes_consulta=None):
     with psycopg.connect(os.environ['DATABASE_URL'],connect_timeout=15) as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE TABLE IF NOT EXISTS numista_cache_v3 (clave TEXT PRIMARY KEY, datos JSONB NOT NULL, fecha TIMESTAMPTZ NOT NULL DEFAULT now())")
-            cur.execute("DELETE FROM numista_cache_v3 WHERE fecha < now()-interval '30 days'")
+            # Preserve cached catalogue data for offline matching.
             cur.execute("SELECT datos FROM numista_cache_v3 WHERE clave=%s",(clave,))
             row=cur.fetchone()
     if row: return row[0]
@@ -305,9 +305,75 @@ def run():
         raise SystemExit(1)
     logging.info('Fin: %s vinculadas, %s para revisión, %s grupos omitidos',vinculadas,dudas,omitidos_lote)
 
+
+def cache_index(rows):
+    types, issues = {}, {}
+    for key, data in rows:
+        path, params = json.loads(key)
+        if path == 'types' and isinstance(data, dict):
+            for item in data.get('types', []):
+                types[int(item['id'])] = item
+        elif re.fullmatch(r'types/\d+/issues', path) and isinstance(data, list) and data:
+            issues[int(path.split('/')[1])] = data
+    return types, issues
+
+
+def offline_choice(row, types, issues):
+    from numista_match import special
+    refs = {int(x) for x in (row['candidatos'] or [])}
+    if not refs or not refs <= types.keys() or not refs <= issues.keys(): return None
+    if not row['anio'] or not row['valor_nominal']: return None
+    n = Decimal(str(row['valor_nominal']))
+    marca = (row['ceca'] or '').strip().upper()
+    pais = row['pais'] or ''
+    desc = ' '.join(filter(None, [pais.split('(',1)[1].rstrip(')') if '(' in pais else '', row['variante'], row['descripcion']]))
+    candidates = {}
+    for ref in refs:
+        item = types[ref]
+        if not (nominal_numista(item)==n if row['divisa'].upper()=='EUR' else nominal_matches(item,n,row['divisa'])): return None
+        if not any(str(e.get('gregorian_year') or e.get('year'))==str(int(row['anio'])) and (not marca or str(e.get('mint_letter') or '').strip().upper()==marca) for e in issues[ref]): return None
+        candidates[ref] = item.get('title','')
+    if not all(candidates.values()): return None
+    selected = choose(candidates, desc)
+    if selected is None: return None
+    # Without a description, only ordinary circulation types are safe enough.
+    if not desc.strip() and (types[selected].get('object_type') or {}).get('id') != 1: return None
+    if special(candidates[selected]): return None
+    return selected
+
+
+def run_offline():
+    from psycopg.rows import dict_row
+    with psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=15) as conn:
+        with conn.cursor() as cur:
+            cur.execute('SELECT clave, datos FROM numista_cache_v3 ORDER BY fecha')
+            types, issues = cache_index(cur.fetchall())
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute("""SELECT c.id,c.pais,c.anio,c.ceca,c.valor_nominal,c.divisa,c.variante,c.descripcion,n.candidatos FROM catalogo c JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE c.tipo='moneda' AND n.estado='revision' AND coalesce(trim(c.referencia_numista),'')='' ORDER BY c.id""")
+            rows=cur.fetchall()
+    proposals=[(r,offline_choice(r,types,issues)) for r in rows]
+    count=0
+    dry=os.environ.get('NUMISTA_APPLY_OFFLINE','0')!='1'
+    for row,ref in proposals:
+        if ref is None: continue
+        logging.info('Propuesta local: ficha %s -> %s',row['id'],ref)
+        if dry: count+=1; continue
+        with psycopg.connect(os.environ['DATABASE_URL'],connect_timeout=15) as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE',(row['id'],))
+                actual=cur.fetchone()
+                if not actual or (actual[0] or '').strip(): continue
+                cur.execute("""UPDATE numista_identificaciones SET estado='confirmada', referencia_propuesta=%s, referencia_confirmada=%s, metodo='cache_local_v1' WHERE catalogo_id=%s AND estado='revision' AND candidatos=%s::jsonb""",(str(ref),str(ref),row['id'],json.dumps(row['candidatos'])))
+                if cur.rowcount!=1: continue
+                cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(ref),row['id']))
+                count+=1
+    logging.info('Modo local: %s fichas examinadas, %s %s, 0 consultas API',len(rows),count,'propuestas' if dry else 'vinculadas')
+
 if __name__ == '__main__':
     # Session-level lock on a direct connection, not a transaction pooler.
     with psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=15, autocommit=True) as lock:
         if not lock.execute('SELECT pg_try_advisory_lock(713826)').fetchone()[0]:
             raise SystemExit('Ya hay un motor activo')
-        run()
+        run_offline()
+        if os.environ.get("NUMISTA_ALLOW_API") == "1":
+            run()
