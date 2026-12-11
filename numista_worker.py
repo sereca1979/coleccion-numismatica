@@ -192,15 +192,17 @@ def cache_numista(path, params, antes_consulta=None):
 class PausaNumista(Exception): pass
 
 def run():
-    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR (n.estado='revision' AND coalesce(n.metodo,'')<>'tipo_moneda_v6')) ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
+    d=consulta("""SELECT c.id,c.pais,c.valor_nominal,c.divisa,c.tipo,c.anio,c.ceca,c.variante FROM catalogo c LEFT JOIN numista_identificaciones n ON n.catalogo_id=c.id WHERE c.tipo='moneda' AND c.valor_nominal>0 AND coalesce(trim(c.referencia_numista),'')='' AND (n.catalogo_id IS NULL OR (n.estado='revision' AND (coalesce(n.metodo,'') NOT IN ('tipo_moneda_v6','tipo_moneda_v7') OR (coalesce(n.metodo,'')='tipo_moneda_v6' AND n.candidatos='[]'::jsonb)))) ORDER BY c.pais,c.valor_nominal,c.anio,c.id""")
     grupos={}
     for r in d.itertuples():
         if supported(r.divisa): grupos.setdefault((r.pais.strip(),Decimal(str(r.valor_nominal)),r.divisa.strip()),[]).append(r)
+    logging.info('Selección remota: %s fichas elegibles, %s grupos con divisa compatible',len(d),len(grupos))
     estados=consulta("SELECT clave_grupo,estado FROM numista_grupos WHERE estado <> 'error' OR ultima_consulta > now()-interval '24 hours'")
-    def clave_de(k): return json.dumps([k[0],str(k[1].normalize()),k[2],'moneda','v6'],ensure_ascii=False)
+    def clave_de(k): return json.dumps([k[0],str(k[1].normalize()),k[2],'moneda','v7'],ensure_ascii=False)
     # All selected rows are new or have not been evaluated by this version.
     errores=set(estados.loc[estados.estado=='error','clave_grupo'])
     lote=[(k,v) for k,v in grupos.items() if clave_de(k) not in errores]
+    logging.info('Grupos disponibles tras excluir errores recientes: %s',len(lote))
     vinculadas=dudas=omitidos_lote=0
     motivo='Procesamiento finalizado'
     clave=None
@@ -220,7 +222,7 @@ def run():
         for pos,((pais,n,divisa),filas) in enumerate(lote):
             clave=None
             antes_consulta()
-            clave=json.dumps([pais,str(n.normalize()),divisa,'moneda','v6'],ensure_ascii=False)
+            clave=json.dumps([pais,str(n.normalize()),divisa,'moneda','v7'],ensure_ascii=False)
             ejecutar("""INSERT INTO numista_grupos(clave_grupo,pais,valor_nominal,divisa,tipo,estado,intentos,ultima_consulta) VALUES (%s,%s,%s,%s,'moneda','en_curso',1,NOW()) ON CONFLICT(clave_grupo) DO UPDATE SET estado='en_curso',intentos=numista_grupos.intentos+1,ultima_consulta=NOW(),observaciones=NULL""",(clave,pais,n,divisa))
             logging.info('Grupo %s/%s',pos+1,len(lote))
             denominacion=denomination(n,divisa)
@@ -289,7 +291,7 @@ def run():
                         estado='confirmada' if claro else 'revision'
                         cur.execute("SELECT referencia_numista FROM catalogo WHERE id=%s FOR UPDATE",(int(r.id),)); actual=cur.fetchone()
                         if not actual or (actual[0] or '').strip(): continue
-                        cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO UPDATE SET grupo_id=EXCLUDED.grupo_id,estado=EXCLUDED.estado,referencia_propuesta=EXCLUDED.referencia_propuesta,referencia_confirmada=EXCLUDED.referencia_confirmada,candidatos=EXCLUDED.candidatos,metodo=EXCLUDED.metodo WHERE numista_identificaciones.estado='revision' AND (jsonb_array_length(EXCLUDED.candidatos)>0 OR jsonb_array_length(numista_identificaciones.candidatos)=0)",(int(r.id),gid,estado,str(matches[0]) if claro or len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_moneda_v6'))
+                        cur.execute("INSERT INTO numista_identificaciones(catalogo_id,grupo_id,estado,referencia_propuesta,referencia_confirmada,candidatos,metodo) VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s) ON CONFLICT(catalogo_id) DO UPDATE SET grupo_id=EXCLUDED.grupo_id,estado=EXCLUDED.estado,referencia_propuesta=EXCLUDED.referencia_propuesta,referencia_confirmada=EXCLUDED.referencia_confirmada,candidatos=EXCLUDED.candidatos,metodo=EXCLUDED.metodo WHERE numista_identificaciones.estado='revision' AND (jsonb_array_length(EXCLUDED.candidatos)>0 OR jsonb_array_length(numista_identificaciones.candidatos)=0)",(int(r.id),gid,estado,str(matches[0]) if claro or len(matches)==1 else None,str(matches[0]) if claro else None,json.dumps(matches),'tipo_moneda_v7'))
                         if cur.rowcount!=1: continue
                         if claro:
                             cur.execute('UPDATE catalogo SET referencia_numista=%s WHERE id=%s',(str(matches[0]),int(r.id))); vinculadas+=1
@@ -309,6 +311,7 @@ def run():
             try: ejecutar("UPDATE numista_grupos SET estado='error',observaciones=%s WHERE clave_grupo=%s",(motivo,clave))
             except Exception: pass
         raise SystemExit(1)
+    logging.info('Motivo de finalización: %s',motivo)
     logging.info('Fin: %s vinculadas, %s para revisión, %s grupos omitidos',vinculadas,dudas,omitidos_lote)
 
 
